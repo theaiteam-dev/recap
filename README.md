@@ -1,0 +1,104 @@
+# Recap
+
+When the prompt cache goes cold, don't reopen the whole season. Start the next episode with a cold open.
+
+Recap is a set of Claude Code hooks. After every turn it writes a short recap of the session from the transcript, with no model call. Before the prompt cache expires, or when the context grows past a size limit, it can clear the session, and the next session starts from the recap instead of the full history.
+
+Why: when a long session sits idle past the cache lifetime, the next prompt pays to cache the whole context again. Clearing costs nothing until the next prompt, and the recap is a few thousand tokens.
+
+Status: early. It runs on Linux with [herdr](https://herdr.dev) panes. T3 Code, Codex and Antigravity support is planned. The code still uses its working names from the project it came from (`cp-handoff`, `SKIM_HANDOFF_*`, `~/.cache/skim-handoff`); renaming them is the first change.
+
+## What the recap holds
+
+Built by a script from the transcript:
+
+- working directory, branch and transcript path
+- the first request and the last ten messages the user typed
+- files edited and read, and the last test or build command with the tail of its output
+- `git status` and unpushed commits
+- background commands and subagents that never reported back
+- issues and pull requests the session opened
+- the last ten assistant messages, each clipped at 3,000 characters, 32,000 in total
+
+In a replay of 39 sessions cut at 200k tokens, a blind judge scored continuations that started from this note the same as continuations with the full context. A two-pass model summary scored no better and was the only form that introduced wrong facts.
+
+## How it works
+
+| Hook | What it does |
+|---|---|
+| `Stop` | Rewrites the recap for the session (about 40 ms on a 3.9 MB transcript). Schedules a size or idle trigger. |
+| `SessionStart` (matcher `clear`) | Loads the recap saved for this pane into the new session, once. |
+| `UserPromptSubmit` | Tells you when a prompt will re-cache a large context whose cache has gone cold. |
+
+Triggers, inside herdr panes only:
+
+- **Size:** context at or above 200k tokens. Waits until the turn is over and the pane is not focused, then clears.
+- **Idle:** context between 100k and 200k on the 1-hour cache. Clears 5 minutes before the cache expires.
+
+A clear is refused, with a herdr notification instead, when the input box holds text (read twice), a background command or subagent has not reported back, the pane is working or blocked, or herdr reports a different session in the pane.
+
+Only interactive sessions are handled. Teammate sessions, headless `claude -p` runs and subagents are skipped.
+
+## Install
+
+Requires [Bun](https://bun.sh), Claude Code and herdr.
+
+```sh
+git clone https://github.com/theaiteam-dev/recap ~/recap
+```
+
+Add the hooks to `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "Stop": [{ "hooks": [{ "type": "command", "command": "bun ~/recap/bin/cp-handoff.ts stop" }] }],
+    "SessionStart": [{ "matcher": "clear", "hooks": [{ "type": "command", "command": "bun ~/recap/bin/cp-handoff.ts session-start" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "bun ~/recap/bin/cp-handoff.ts prompt" }] }]
+  }
+}
+```
+
+Automatic clearing is off by default; the triggers notify instead. Turn it on with `SKIM_HANDOFF_AUTOCLEAR=1` in the hook environment.
+
+Optional: the `mods/handoff-note` mod shows one line under the prompt after a clear, and `/note` opens the recap in a pane without sending it to the model. Load it with `claude --plugin-dir ~/recap/mods/handoff-note` or `CLAUDE_CODE_PLUGIN_DIRS`.
+
+## Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SKIM_HANDOFF_AUTOCLEAR` | unset | `1` lets the triggers clear. Anything else notifies only. |
+| `SKIM_HANDOFF_SIZE` | `200000` | Size trigger, in context tokens. |
+| `SKIM_HANDOFF_IDLE_MIN` | `100000` | Smallest context the idle trigger acts on. |
+| `SKIM_HANDOFF_DIR` | `~/.cache/skim-handoff` | Where recaps, pane records and the ledger are kept. |
+| `SKIM_HANDOFF_SPLIT` | unset | `1` assigns each chain of sessions to clear or control, for measuring. |
+
+## Files and privacy
+
+Everything stays on your machine. Under the data directory: `sessions/` holds each session's recap and state, `panes/` maps herdr panes to sessions, `loaded/` holds the recap a cleared session started from, and `ledger.jsonl` records every decision. Recaps contain your conversation text, so treat the directory like your transcripts.
+
+## Commands
+
+```sh
+bun bin/cp-handoff.ts note <transcript.jsonl>   # print the recap for any transcript
+```
+
+`stop`, `session-start` and `prompt` are the hooks; `fire` is scheduled by the Stop hook.
+
+## Known limits
+
+- Only herdr panes are cleared. Elsewhere the recap is written but nothing is scheduled.
+- A manual `/clear` loads whatever recap exists. If the last turn was interrupted, the recap is one turn behind, and if there is none the new session starts empty without saying so.
+- A headless `claude -p` run inside a pane reports its own session id to herdr, which blocks the clear until the pane reports again.
+- A session that ever started a teammate is never cleared automatically.
+
+## Development
+
+```sh
+bun install
+bun run check
+```
+
+## License
+
+MIT

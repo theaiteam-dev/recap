@@ -1,0 +1,1 @@
+{ "name": "handoff-note", "version": "0.2.0", "description": "Shows the handoff note of a cleared session: a status entry under the prompt and a /note pane. Reads the files the skim handoff hooks write.", "license": "MIT" }

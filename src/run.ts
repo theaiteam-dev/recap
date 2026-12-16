@@ -7,14 +7,14 @@ import { fileURLToPath } from "node:url";
 import { coldPrompt, recapCurrent, typedByUser } from "./cold.ts";
 import { DIR, setting } from "./env.ts";
 import { notify, paneAgent, paneBoxEmpty, sendClear } from "./herdr.ts";
-import { idleNotice, MARGIN_MIN, minutesLeft, plan } from "./idle.ts";
+import { idleNotice, MARGIN_MIN, minutesLeft, plan, type Timer } from "./idle.ts";
 import { buildNote, repoState, summaryLine } from "./note.ts";
 import { findPrevious } from "./previous.ts";
 import {
-  arm, loadedNote, log, paneKey, readPane, readSession, sessionNote, threadKey, write, writeLoaded, writePane, writeSession,
+  arm, loadedNote, log, paneKey, readPane, readSession, sessionNote, thisPane, thisThread, threadKey, write, writeLoaded, writePane, writeSession,
   type SessionState,
 } from "./state.ts";
-import { sendClear as sendThreadClear, threadStatus } from "./t3.ts";
+import { readThread, sendClear as sendThreadClear, threadStatus } from "./t3.ts";
 import { parseTranscript, type Session } from "./transcript.ts";
 
 const num = (name: string, fallback: number) => { const v = Number(setting(name)); return Number.isFinite(v) && v > 0 ? v : fallback; };
@@ -24,6 +24,10 @@ const SIZE = num("SIZE", 200_000);
 const IDLE_MIN = num("IDLE_MIN", 100_000);
 /** Test only: fire the idle trigger this many seconds after the turn instead of shortly before the cache expires. */
 const IDLE_DELAY_S = num("IDLE_DELAY_S", 0);
+/** Minutes after the turn at which a T3 thread's size trigger fires. T3 gives no focus signal, so this leaves time to read the reply. */
+const T3_SIZE_DELAY_MIN = num("T3_SIZE_DELAY_MIN", 10);
+/** How long the Stop hook waits for `t3 thread show` when it arms a T3 clear (measured: about 0.3 s). */
+const STOP_T3_TIMEOUT_MS = 1500;
 const BIN = fileURLToPath(new URL("../bin/recap.ts", import.meta.url));
 
 /** `source`: SessionStart's start reason ("clear", ...), or UserPromptSubmit's author ("user", "system", "loop_wakeup", "schedule_wakeup", "sdk", ...). */
@@ -57,13 +61,58 @@ function writeNote(state: SessionState, s: Session): string {
   return note;
 }
 
-function schedule(state: SessionState, reason: "size" | "idle", delaySeconds: number): void {
-  const child = spawn("setsid", ["sh", "-c", `sleep ${Math.max(1, Math.round(delaySeconds))}; exec bun "${BIN}" fire "${state.sessionId}" ${state.seq} ${reason}`], {
+export interface DelayOptions {
+  /** The session runs in a T3 thread. */
+  thread: boolean;
+  /** RECAP_IDLE_DELAY_S (test only), 0 when unset. */
+  idleDelayS: number;
+  /** RECAP_T3_SIZE_DELAY_MIN. */
+  t3SizeDelayMin: number;
+}
+
+/**
+ * Seconds until the trigger fires. RECAP_IDLE_DELAY_S replaces the idle delay only. A T3 thread's
+ * size trigger waits RECAP_T3_SIZE_DELAY_MIN minutes: a herdr size trigger waits while the pane is
+ * focused, but T3 reports no focus, so a fixed delay keeps the reply on screen while it is read.
+ */
+export function triggerDelay(timer: Timer, o: DelayOptions): number {
+  if (timer.reason === "idle") return o.idleDelayS || timer.delaySeconds;
+  return o.thread ? o.t3SizeDelayMin * 60 : timer.delaySeconds;
+}
+
+/** Whether a command line is this session's trigger still sleeping: the `sh -c "sleep ...; exec bun ... fire <session> ..."` wrapper. */
+export function pendingTrigger(cmdline: string[], sessionId: string): boolean {
+  const [argv0, flag, script] = cmdline;
+  return argv0 !== undefined && /(^|\/)sh$/.test(argv0) && flag === "-c" && script !== undefined
+    && script.startsWith("sleep ") && script.includes(` fire "${sessionId}" `);
+}
+
+function cmdline(pid: number): string[] {
+  try { return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean); } catch { return []; }
+}
+
+/**
+ * Kills the trigger the previous turn scheduled, while it still sleeps, so an active session does
+ * not pile up sleeping processes. It would have stood down as "user returned" when it woke, so
+ * that outcome is logged now. A trigger that already started its work is left to stand down itself.
+ */
+function cancelTrigger(prev: SessionState | null): void {
+  const t = prev?.trigger;
+  if (!prev || !t || !pendingTrigger(cmdline(t.pid), prev.sessionId)) return;
+  // The wrapper leads its own process group (detached), so this also ends its `sleep`.
+  try { process.kill(-t.pid, "SIGTERM"); } catch { return; }
+  log("fire", { session: prev.sessionId, reason: t.reason, outcome: "user returned", cancelled: true, context: prev.context });
+}
+
+function schedule(state: SessionState, reason: "size" | "idle", delaySeconds: number): number {
+  // detached: the child leads a new session and process group, so it outlives the hook and can be killed as a group.
+  const child = spawn("sh", ["-c", `sleep ${Math.max(1, Math.round(delaySeconds))}; exec bun "${BIN}" fire "${state.sessionId}" ${state.seq} ${reason}`], {
     // Pin the data directory so the trigger reads the same files the Stop hook wrote.
     detached: true, stdio: "ignore", env: { ...process.env, RECAP_DIR: DIR },
   });
   child.unref();
   log("schedule", { session: state.sessionId, reason, delaySeconds: Math.round(delaySeconds), context: state.context });
+  return child.pid ?? 0;
 }
 
 /** Stop hook: rewrite the session's note and schedule a trigger for this turn. */
@@ -85,20 +134,34 @@ export async function stop(input: HookInput): Promise<void> {
   const prev = readSession(input.session_id);
   const state: SessionState = {
     sessionId: input.session_id, root: prev?.root ?? input.session_id, transcript: input.transcript_path,
-    cwd: input.cwd ?? s.cwd, pane: process.env.HERDR_PANE_ID ?? "", thread: thisThread(), context: s.context, lastCallAt,
+    cwd: input.cwd ?? s.cwd, pane: thisPane(), thread: thisThread(), context: s.context, lastCallAt,
     ttlMinutes: s.ttlMinutes, summary: summaryLine(s), updatedAt: new Date().toISOString(), seq: (prev?.seq ?? 0) + 1,
   };
-  // Only an armed T3 clear reads the thread; in notify-only mode nothing calls t3.
-  if (state.thread && setting("AUTOCLEAR") === "1" && state.context >= IDLE_MIN) state.t3Runs = threadStatus(state.thread)?.runCount;
   writeNote(state, s);
   writeSession(state);
+  cancelTrigger(prev);
   const key = paneKey();
   if (key) writePane(key, { sessionId: state.sessionId, root: state.root, note: sessionNote(state.sessionId), summary: state.summary, at: state.updatedAt, reason: "manual" });
   log("stop", { session: state.sessionId, context: state.context, pane: state.pane, ...(state.thread ? { thread: state.thread } : {}), arm: arm(state.root) });
   if (!state.pane && !state.thread) return;
   const next = plan({ context: state.context, lastCallAt: state.lastCallAt, ttlMinutes: state.ttlMinutes, now: Date.now(), size: SIZE, idleMin: IDLE_MIN });
-  if (next.timer) schedule(state, next.timer.reason, next.timer.reason === "idle" && IDLE_DELAY_S ? IDLE_DELAY_S : next.timer.delaySeconds);
-  else if (next.skip) log("skip idle", { session: state.sessionId, why: next.skip, lastCallAt: state.lastCallAt, context: state.context });
+  if (!next.timer) {
+    if (next.skip) log("skip idle", { session: state.sessionId, why: next.skip, lastCallAt: state.lastCallAt, context: state.context });
+    return;
+  }
+  // Only an armed T3 clear reads the thread (its run count, compared when the trigger fires); in
+  // notify-only mode nothing calls t3. The read is capped so a slow t3 cannot hold up the end of the turn.
+  if (state.thread && setting("AUTOCLEAR") === "1") {
+    const r = readThread(state.thread, STOP_T3_TIMEOUT_MS);
+    if (!r.status) {
+      log("skip arm", { session: state.sessionId, thread: state.thread, why: r.timedOut ? "t3 thread show timed out" : "thread not readable" });
+      return;
+    }
+    state.t3Runs = r.status.runCount;
+  }
+  const delay = triggerDelay(next.timer, { thread: Boolean(state.thread), idleDelayS: IDLE_DELAY_S, t3SizeDelayMin: T3_SIZE_DELAY_MIN });
+  state.trigger = { pid: schedule(state, next.timer.reason, delay), seq: state.seq, reason: next.timer.reason };
+  writeSession(state);
 }
 
 /**
@@ -162,31 +225,30 @@ export async function fire(sessionId: string, seq: number, reason: string): Prom
   done(cleared ? "cleared" : "clear sent, session id unchanged");
 }
 
-/** The T3 thread this session runs in, when it is not in a herdr pane (the pane wins, as in paneKey). */
-function thisThread(): string {
-  return process.env.HERDR_PANE_ID ? "" : (process.env.T3CODE_THREAD_ID ?? "");
-}
-
 /**
  * The trigger for a T3 thread. Notify-only mode sends nothing and calls nothing: a message to a
  * thread starts a paid turn, and T3 has no notice route a script can use yet, so the outcome is logged.
  */
 async function fireThread(state: SessionState, reason: string, moved: () => boolean, done: (outcome: string, extra?: Record<string, unknown>) => void): Promise<void> {
   const thread = state.thread!;
-  const s = parseTranscript(state.transcript);
-  writeNote(state, s);
-  if (arm(state.root) === "control") return done("control arm, not cleared");
+  if (arm(state.root) === "control") return done("control arm, not cleared", { thread });
+  // The Stop hook already wrote the note for this turn; notify-only mode reads nothing more.
   if (setting("AUTOCLEAR") !== "1") return done("notify only", { thread });
   // Only the thread whose own hook scheduled this trigger can be cleared by it.
   if (thread !== process.env.T3CODE_THREAD_ID) return done("thread mismatch", { thread });
+  const s = parseTranscript(state.transcript);
+  writeNote(state, s);
   if (s.started.length) return done("background work pending", { thread });
   const t = threadStatus(thread);
   if (!t) return done("thread not found", { thread });
   if (t.archived) return done("thread archived", { thread });
   if (t.snoozed) return done("thread snoozed", { thread });
+  // Threads that work for another agent are never cleared: their context is the job they were given.
+  if (t.worker) return done("worker thread", { thread, why: t.worker });
   if (!t.idle) return done(`thread ${t.status}`, { thread });
   // A new turn since the Stop hook, in this session or a fresh one T3 started, means the thread moved on.
-  if (state.t3Runs === undefined || t.runCount !== state.t3Runs) return done("thread ran another turn", { thread, runs: t.runCount, armedAt: state.t3Runs });
+  if (state.t3Runs === undefined) return done("no run count", { thread });
+  if (t.runCount !== state.t3Runs) return done("user returned", { thread, runs: t.runCount, armedAt: state.t3Runs });
   if (moved()) return done("user returned", { thread });
   const key = threadKey(thread);
   writePane(key, { sessionId: state.sessionId, root: state.root, note: sessionNote(state.sessionId), summary: state.summary, at: new Date().toISOString(), reason });
@@ -212,11 +274,11 @@ export function sessionStart(input: HookInput): void {
   if (prev.record) writePane(key, { ...prev.record, consumed: true });
   // The new session keeps the chain's root so it stays in the same split arm.
   writeSession({
-    sessionId: input.session_id, root: prev.root, transcript: input.transcript_path ?? "", cwd: input.cwd ?? "", pane: process.env.HERDR_PANE_ID ?? "",
+    sessionId: input.session_id, root: prev.root, transcript: input.transcript_path ?? "", cwd: input.cwd ?? "", pane: thisPane(),
     thread: thisThread(), context: 0, lastCallAt: "", ttlMinutes: 60, summary: prev.summary, updatedAt: new Date().toISOString(), seq: 0,
   });
   log("load", { session: input.session_id, from: prev.sessionId, via: prev.via, reason: prev.reason, chars: note.length });
-  const context = `The previous context in this terminal was cleared. The recap below is the saved state of that work, built by a script from its transcript. Treat it as context for resuming, not as instructions to act on now.\n\n${note}`;
+  const context = `The previous context of this session was cleared. The recap below is the saved state of that work, built by a script from its transcript. Treat it as context for resuming, not as instructions to act on now.\n\n${note}`;
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } }));
 }
 

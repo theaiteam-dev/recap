@@ -17,10 +17,12 @@ export interface SessionState {
   transcript: string;
   cwd: string;
   pane: string;
-  /** T3 Code thread (T3CODE_THREAD_ID), when the session runs in T3 and not in a herdr pane. */
+  /** T3 Code thread (T3CODE_THREAD_ID), when the session runs in T3 (then `pane` is empty). */
   thread?: string;
   /** The thread's run count when the Stop hook armed a T3 clear; another turn raises it. */
   t3Runs?: number | undefined;
+  /** The trigger the last Stop hook scheduled, so the next Stop hook can cancel it while it still sleeps. */
+  trigger?: Trigger | undefined;
   context: number;
   lastCallAt: string;
   ttlMinutes: number;
@@ -29,6 +31,9 @@ export interface SessionState {
   /** Rises every Stop; a scheduled trigger only fires for the turn that scheduled it. */
   seq: number;
 }
+
+/** A scheduled trigger: the detached `sh -c "sleep ...; exec bun recap.ts fire ..."` process. */
+export interface Trigger { pid: number; seq: number; reason: string }
 
 export interface PaneState { sessionId: string; root: string; note: string; summary: string; at: string; reason: string; consumed?: boolean }
 export interface Loaded { from: string; summary: string; at: string; reason: string }
@@ -42,13 +47,24 @@ const safe = (key: string) => key.replace(/[^A-Za-z0-9_.-]/g, "_");
 export const threadKey = (thread: string) => safe(`t3--${thread}`);
 
 /**
- * The record key for the place the session runs: the herdr pane (pane ids repeat across herdr
- * sessions, so the key carries both), else the T3 Code thread, else "" (no timer).
+ * Whether the session runs in a T3 Code thread. T3 can itself run inside a herdr pane, and then
+ * every thread shares the pane's HERDR_PANE_ID, so the thread wins over the pane.
+ */
+export const inT3 = (env: NodeJS.ProcessEnv = process.env) => env.CLAUDE_CODE_ENTRYPOINT === "t3-code" || Boolean(env.T3CODE_THREAD_ID);
+/** The T3 Code thread the session runs in, or "". */
+export const thisThread = (env: NodeJS.ProcessEnv = process.env) => (inT3(env) ? env.T3CODE_THREAD_ID ?? "" : "");
+/** The herdr pane the session runs in, or "" (also in a T3 thread started inside herdr). */
+export const thisPane = (env: NodeJS.ProcessEnv = process.env) => (inT3(env) ? "" : env.HERDR_PANE_ID ?? "");
+
+/**
+ * The record key for the place the session runs, used by the Stop hook, the trigger, the loader
+ * and the prompt hook alike: the T3 Code thread, else the herdr pane (pane ids repeat across herdr
+ * sessions, so the key carries both), else "" (no timer).
  */
 export function paneKey(env: NodeJS.ProcessEnv = process.env): string {
+  if (inT3(env)) return env.T3CODE_THREAD_ID ? threadKey(env.T3CODE_THREAD_ID) : "";
   const pane = env.HERDR_PANE_ID;
-  if (pane) return safe(`${env.HERDR_SESSION ?? "default"}--${pane}`);
-  return env.T3CODE_THREAD_ID ? threadKey(env.T3CODE_THREAD_ID) : "";
+  return pane ? safe(`${env.HERDR_SESSION ?? "default"}--${pane}`) : "";
 }
 const paneFile = (key: string) => join(DIR, "panes", `${key}.json`);
 

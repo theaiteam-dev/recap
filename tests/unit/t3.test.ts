@@ -1,11 +1,15 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import "../setup.ts"; // first: isolates the test from live data and real CLIs, from any directory
+import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { derivedFromClear } from "../../src/previous.ts";
-import { eligible, fire, sessionStart } from "../../src/run.ts";
-import { DIR, loadedNote, paneKey, readLoaded, readPane, sessionNote, threadKey, write, writePane, writeSession, type SessionState } from "../../src/state.ts";
-import { parseThreadShow } from "../../src/t3.ts";
+import { eligible, fire, pendingTrigger, sessionStart, stop, triggerDelay } from "../../src/run.ts";
+import {
+  DIR, loadedNote, paneKey, readLoaded, readPane, readSession, sessionNote, thisPane, thisThread, threadKey, write, writePane, writeSession,
+  type SessionState,
+} from "../../src/state.ts";
+import { parseThreadShow, workerReason } from "../../src/t3.ts";
 import { parseTranscript } from "../../src/transcript.ts";
 
 const FIXTURES = join(import.meta.dir, "..", "fixtures");
@@ -85,17 +89,73 @@ test("derivedFromClear is null with no entry, or with an entry from resume, comp
 
 // ---------- timer key ----------
 
-test("the timer key is the herdr pane when there is one, else the T3 thread", () => {
-  expect(paneKey({ HERDR_PANE_ID: "w1-2", HERDR_SESSION: "main", T3CODE_THREAD_ID: THREAD })).toBe("main--w1-2");
+test("the timer key is the T3 thread when there is one, else the herdr pane", () => {
+  expect(paneKey({ HERDR_PANE_ID: "w1-2", HERDR_SESSION: "main" })).toBe("main--w1-2");
   expect(paneKey({ T3CODE_THREAD_ID: "mcp:launch:5766f73f" })).toBe("t3--mcp_launch_5766f73f");
   expect(paneKey({ T3CODE_THREAD_ID: THREAD })).toBe(threadKey(THREAD));
   expect(paneKey({})).toBe("");
 });
 
+test("T3 started inside herdr keys on the thread, so its threads do not share the pane's record", () => {
+  const env = { HERDR_PANE_ID: "w1-2", HERDR_SESSION: "main", T3CODE_THREAD_ID: THREAD, CLAUDE_CODE_ENTRYPOINT: "t3-code" };
+  expect(paneKey(env)).toBe(threadKey(THREAD));
+  expect(paneKey({ ...env, CLAUDE_CODE_ENTRYPOINT: undefined })).toBe(threadKey(THREAD));
+  expect(paneKey({ ...env, T3CODE_THREAD_ID: "mcp:other" })).toBe(threadKey("mcp:other"));
+  // The trigger's target follows: the thread, not the pane.
+  expect(thisThread(env)).toBe(THREAD);
+  expect(thisPane(env)).toBe("");
+  // A T3 session without a thread id has no key at all rather than the shared pane key.
+  expect(paneKey({ HERDR_PANE_ID: "w1-2", CLAUDE_CODE_ENTRYPOINT: "t3-code" })).toBe("");
+  expect(thisPane({ HERDR_PANE_ID: "w1-2", CLAUDE_CODE_ENTRYPOINT: "cli" })).toBe("w1-2");
+});
+
+// ---------- trigger delay ----------
+
+test("RECAP_IDLE_DELAY_S replaces the idle delay only", () => {
+  const herdr = { thread: false, idleDelayS: 30, t3SizeDelayMin: 10 };
+  expect(triggerDelay({ reason: "idle", delaySeconds: 3300 }, herdr)).toBe(30);
+  expect(triggerDelay({ reason: "size", delaySeconds: 5 }, herdr)).toBe(5);
+  expect(triggerDelay({ reason: "idle", delaySeconds: 3300 }, { ...herdr, idleDelayS: 0 })).toBe(3300);
+});
+
+test("a T3 thread's size trigger waits RECAP_T3_SIZE_DELAY_MIN; its idle trigger and herdr's size trigger do not", () => {
+  const t3 = { thread: true, idleDelayS: 0, t3SizeDelayMin: 10 };
+  expect(triggerDelay({ reason: "size", delaySeconds: 5 }, t3)).toBe(600);
+  expect(triggerDelay({ reason: "size", delaySeconds: 5 }, { ...t3, t3SizeDelayMin: 2 })).toBe(120);
+  expect(triggerDelay({ reason: "idle", delaySeconds: 3300 }, t3)).toBe(3300);
+  expect(triggerDelay({ reason: "size", delaySeconds: 5 }, { ...t3, thread: false })).toBe(5);
+});
+
+// ---------- pending trigger ----------
+
+test("pendingTrigger matches only this session's trigger while it sleeps", () => {
+  const wrapper = (id: string) => ["sh", "-c", `sleep 600; exec bun "/x/bin/recap.ts" fire "${id}" 3 size`];
+  expect(pendingTrigger(wrapper("s-1"), "s-1")).toBe(true);
+  expect(pendingTrigger(["/bin/sh", ...wrapper("s-1").slice(1)], "s-1")).toBe(true);
+  expect(pendingTrigger(wrapper("s-12"), "s-1")).toBe(false);
+  expect(pendingTrigger(wrapper("s-1"), "s-2")).toBe(false);
+  // Once it execs into the fire command it is doing its work and is left alone.
+  expect(pendingTrigger(["bun", "/x/bin/recap.ts", "fire", "s-1", "3", "size"], "s-1")).toBe(false);
+  // A reused pid running something else.
+  expect(pendingTrigger(["sh", "-c", "sleep 600"], "s-1")).toBe(false);
+  expect(pendingTrigger(["vim", "fire", "s-1"], "s-1")).toBe(false);
+  expect(pendingTrigger([], "s-1")).toBe(false);
+});
+
 // ---------- thread status ----------
 
 test("thread status from a captured idle thread", () => {
-  expect(parseThreadShow(IDLE)).toEqual({ status: "completed", idle: true, archived: false, snoozed: false, runCount: 1 });
+  // The captured thread was launched through T3's MCP tools, so an agent created it.
+  expect(parseThreadShow(IDLE)).toEqual({ status: "completed", idle: true, archived: false, snoozed: false, runCount: 1, worker: "thread created by an agent" });
+});
+
+test("worker threads: subagent, delegated, created by an agent; a person's thread or fork is not one", () => {
+  expect(workerReason({ createdBy: "agent", relationshipToParent: "subagent", parentThreadId: "mcp:p" })).toBe("subagent thread");
+  expect(workerReason({ createdBy: "user", delegatedFrom: { environmentId: "e", threadId: "t", title: "x" } })).toBe("delegated thread");
+  expect(workerReason({ createdBy: "agent", relationshipToParent: null })).toBe("thread created by an agent");
+  expect(workerReason({ createdBy: "user", relationshipToParent: null, parentThreadId: null })).toBeNull();
+  expect(workerReason({ createdBy: "user", relationshipToParent: "fork", parentThreadId: "mcp:p" })).toBeNull();
+  expect(workerReason({})).toBeNull();
 });
 
 test("thread status from a captured thread with a run in progress", () => {
@@ -123,11 +183,14 @@ let stubLog = "";
 const saved: Record<string, string | undefined> = {};
 beforeEach(() => {
   stubLog = join(tmp(), "calls.log");
-  for (const k of ["T3CODE_THREAD_ID", "RECAP_AUTOCLEAR", "T3_STUB_LOG", "T3_STUB_SHOW", "T3_STUB_CONSUME", "HERDR_PANE_ID"]) saved[k] = process.env[k];
+  for (const k of ["T3CODE_THREAD_ID", "RECAP_AUTOCLEAR", "T3_STUB_LOG", "T3_STUB_SHOW", "T3_STUB_CONSUME", "T3_STUB_SLEEP_MS", "HERDR_PANE_ID", "HERDR_SESSION", "CLAUDE_CODE_ENTRYPOINT"]) saved[k] = process.env[k];
   process.env.T3_STUB_LOG = stubLog;
   process.env.T3CODE_THREAD_ID = THREAD;
   delete process.env.RECAP_AUTOCLEAR;
   delete process.env.HERDR_PANE_ID;
+  delete process.env.HERDR_SESSION;
+  delete process.env.T3_STUB_SLEEP_MS;
+  process.env.CLAUDE_CODE_ENTRYPOINT = "t3-code";
 });
 afterEach(() => {
   for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
@@ -137,7 +200,8 @@ const calls = (): string[][] => (existsSync(stubLog) ? readFileSync(stubLog, "ut
 function show(patch: Record<string, unknown> = {}): void {
   const d = JSON.parse(IDLE) as { thread: Record<string, unknown> };
   const path = join(tmp(), "show.json");
-  writeFileSync(path, JSON.stringify({ ...d, thread: { ...d.thread, threadId: THREAD, ...patch } }));
+  // A thread a person created, unless the patch says otherwise.
+  writeFileSync(path, JSON.stringify({ ...d, thread: { ...d.thread, threadId: THREAD, createdBy: "user", creationSource: "web", ...patch } }));
   process.env.T3_STUB_SHOW = path;
 }
 function lastFire(session: string): Record<string, unknown> {
@@ -189,7 +253,7 @@ test("auto-clear sends nothing to a busy, archived, snoozed or re-run thread", a
     [{ status: "running", activeRunId: "run:x" }, "thread running"],
     [{ archived: true }, "thread archived"],
     [{ snoozed: true }, "thread snoozed"],
-    [{ runCount: 2 }, "thread ran another turn"],
+    [{ runCount: 2 }, "user returned"],
   ];
   for (const [patch, outcome] of cases) {
     show(patch);
@@ -198,6 +262,40 @@ test("auto-clear sends nothing to a busy, archived, snoozed or re-run thread", a
     expect(lastFire(s.sessionId).outcome).toBe(outcome);
   }
   expect(calls().filter((c) => c[1] === "send")).toEqual([]);
+});
+
+test("auto-clear without a recorded run count logs no run count and sends nothing", async () => {
+  process.env.RECAP_AUTOCLEAR = "1";
+  show();
+  const s = t3Session({ t3Runs: undefined });
+  await fire(s.sessionId, 1, "idle");
+  expect(lastFire(s.sessionId).outcome).toBe("no run count");
+  expect(calls().filter((c) => c[1] === "send")).toEqual([]);
+});
+
+test("auto-clear never clears a subagent, delegated or agent-created thread", async () => {
+  process.env.RECAP_AUTOCLEAR = "1";
+  const cases: [Record<string, unknown>, string][] = [
+    [{ relationshipToParent: "subagent", parentThreadId: "mcp:parent", readOnly: true }, "subagent thread"],
+    [{ delegatedFrom: { environmentId: "env", threadId: "mcp:boss", title: "boss" } }, "delegated thread"],
+    [{ createdBy: "agent", creationSource: "mcp" }, "thread created by an agent"],
+  ];
+  for (const [patch, why] of cases) {
+    show(patch);
+    const s = t3Session();
+    await fire(s.sessionId, 1, "idle");
+    expect(lastFire(s.sessionId)).toMatchObject({ outcome: "worker thread", why });
+  }
+  expect(calls().filter((c) => c[1] === "send")).toEqual([]);
+});
+
+test("notify-only mode does not reparse the transcript or rewrite the note", async () => {
+  show();
+  const s = t3Session();
+  write(sessionNote(s.sessionId), "note written by the Stop hook");
+  await fire(s.sessionId, 1, "size");
+  expect(lastFire(s.sessionId).outcome).toBe("notify only");
+  expect(readFileSync(sessionNote(s.sessionId), "utf8")).toBe("note written by the Stop hook");
 });
 
 test("auto-clear never sends to a thread other than the one whose hook scheduled the trigger", async () => {
@@ -262,4 +360,79 @@ test("with no derived-from entry, or one from another via, the loader falls back
     expect(out).toContain(`record for ${old.sessionId}`);
     expect(readPane(threadKey(THREAD))?.consumed).toBe(true);
   }
+});
+
+// ---------- the Stop hook in a T3 thread ----------
+
+const spawned: number[] = [];
+afterAll(() => { for (const pid of spawned) { try { process.kill(-pid, "SIGTERM"); } catch { /* gone */ } } });
+
+/** Runs the Stop hook on a large T3 session (size trigger) and returns its saved state. */
+async function stopT3(id: string): Promise<SessionState> {
+  const big = { ...reply("all done", new Date().toISOString()), message: { ...reply("all done").message, usage: { input_tokens: 10, cache_read_input_tokens: 250_000 } } };
+  const path = transcript([t3User("work on the parser", new Date(Date.now() - 5000).toISOString()), big]);
+  await stop({ session_id: id, transcript_path: path, cwd: tmp() });
+  const state = readSession(id)!;
+  if (state.trigger) spawned.push(state.trigger.pid);
+  return state;
+}
+const ledger = (session: string, event: string) =>
+  readFileSync(join(DIR, "ledger.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>)
+    .filter((e) => e.event === event && e.session === session);
+const alive = (pid: number) => { try { return readFileSync(`/proc/${pid}/cmdline`, "utf8").length > 0; } catch { return false; } };
+
+test("the Stop hook in notify-only mode makes no t3 call and records no run count", async () => {
+  show();
+  const id = `stop-notify-${process.pid}`;
+  const state = await stopT3(id);
+  expect(calls()).toEqual([]);
+  expect(state.thread).toBe(THREAD);
+  expect(state.t3Runs).toBeUndefined();
+  expect(ledger(id, "schedule")[0]).toMatchObject({ reason: "size", delaySeconds: 600 });
+});
+
+test("the Stop hook with auto-clear records the run count from one t3 read", async () => {
+  process.env.RECAP_AUTOCLEAR = "1";
+  show({ runCount: 4 });
+  const state = await stopT3(`stop-armed-${process.pid}`);
+  expect(calls()).toEqual([["thread", "show", THREAD, "--json", "--messages", "0"]]);
+  expect(state.t3Runs).toBe(4);
+  expect(state.trigger?.reason).toBe("size");
+});
+
+test("the Stop hook gives up on a slow t3 after 1.5 s and schedules nothing", async () => {
+  process.env.RECAP_AUTOCLEAR = "1";
+  process.env.T3_STUB_SLEEP_MS = "4000";
+  show();
+  const id = `stop-slow-${process.pid}`;
+  const started = Date.now();
+  const state = await stopT3(id);
+  expect(Date.now() - started).toBeLessThan(3500);
+  expect(ledger(id, "skip arm")[0]).toMatchObject({ why: "t3 thread show timed out" });
+  expect(ledger(id, "schedule")).toEqual([]);
+  expect(state.trigger).toBeUndefined();
+}, 10_000);
+
+test("the Stop hook in T3 inside herdr keys on the thread and targets it", async () => {
+  process.env.HERDR_PANE_ID = "w9-9";
+  process.env.HERDR_SESSION = "main";
+  show();
+  const id = `stop-herdr-${process.pid}`;
+  const state = await stopT3(id);
+  expect(state.pane).toBe("");
+  expect(state.thread).toBe(THREAD);
+  expect(readPane(threadKey(THREAD))?.sessionId).toBe(id);
+  expect(existsSync(join(DIR, "panes", "main--w9-9.json"))).toBe(false);
+});
+
+test("a new turn kills the previous turn's sleeping trigger and logs it as user returned", async () => {
+  show();
+  const id = `stop-pileup-${process.pid}`;
+  const first = (await stopT3(id)).trigger!;
+  expect(alive(first.pid)).toBe(true);
+  const second = (await stopT3(id)).trigger!;
+  await Bun.sleep(200);
+  expect(alive(first.pid)).toBe(false);
+  expect(alive(second.pid)).toBe(true);
+  expect(ledger(id, "fire")).toEqual([expect.objectContaining({ reason: "size", outcome: "user returned", cancelled: true })]);
 });

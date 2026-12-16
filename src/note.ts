@@ -1,5 +1,5 @@
-// Builds the handoff note from a parsed transcript. The form is the one the
-// needed-facts test scored (docs/context-handoff.md): no model call, the last
+// Builds the recap from a parsed transcript. The form is the one the
+// needed-facts test scored (skim's private spec, docs/context-handoff.md): no model call, the last
 // ten typed user messages and the last ten assistant messages.
 import { spawnSync } from "node:child_process";
 import type { Session } from "./transcript.ts";
@@ -34,7 +34,7 @@ export interface NoteInput { session: Session; transcriptPath: string; cwd: stri
 
 export function buildNote({ session: s, transcriptPath, cwd, repo, now }: NoteInput): string {
   const out: string[] = [];
-  out.push("# Handoff from the previous context", "");
+  out.push("# Recap of the previous context", "");
   out.push(`Working directory: ${cwd}.${repo.branch ? ` Branch: ${repo.branch}.` : ""} Note written ${stamp(now)}.`, "");
   out.push(`The full transcript of the previous context is at ${transcriptPath} (JSONL). If you need a detail this note does not give (an exact figure, an earlier decision, a command's output), grep that file for it rather than guessing or redoing the work.`, "");
 

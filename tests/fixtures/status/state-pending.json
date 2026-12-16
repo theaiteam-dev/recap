@@ -1,0 +1,14 @@
+{
+ "sessionId": "aaaa1111-0000-4000-8000-000000000001",
+ "root": "aaaa1111-0000-4000-8000-000000000001",
+ "transcript": "/tmp/t.jsonl",
+ "cwd": "/repo",
+ "pane": "p_1",
+ "context": 184000,
+ "lastCallAt": "2026-12-16T14:01:50.000Z",
+ "ttlMinutes": 60,
+ "summary": "fix the status line",
+ "updatedAt": "2026-12-16T14:02:00.000Z",
+ "seq": 3,
+ "pending": 2
+}

@@ -1,10 +1,14 @@
-// Reads a Claude Code transcript (JSONL) into the parts the handoff note and
+// Reads a Claude Code transcript (JSONL) into the parts the recap and
 // the clear triggers need. No model call anywhere in this module.
 import { readFileSync } from "node:fs";
 
 export interface Typed { ts: string; text: string }
 export interface Said { ts: string; text: string }
-export interface Started { ts: string; kind: "background command" | "subagent"; what: string; command: string; output?: string }
+export interface Started {
+  ts: string; kind: "background command" | "subagent"; what: string; command: string; output?: string;
+  /** A team member ("Spawned successfully"): it reports through teammate messages and never sends a <task-notification>. */
+  teammate?: true;
+}
 export interface Opened { ts: string; url: string; title: string; later: string[] }
 
 export interface Session {
@@ -35,6 +39,24 @@ function textOf(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   return content.map((b) => (b && typeof b === "object" && (b as { type?: string }).type === "text" ? String((b as { text?: string }).text ?? "") : "")).filter(Boolean).join("\n");
+}
+
+// T3 Code puts a note in front of messages that a person did not type in the thread
+// (orchestrationV2.ts withMessageSenderNote): sent through its tools or CLI, by another
+// thread's agent, or by a scheduled task. The tools note is dropped, since a person usually
+// sent it; a note naming another sender is kept in short form.
+const T3_NOTE = /^\[T3 Code: ([^\]]*)\]\s*/;
+
+function withoutT3Note(text: string): string {
+  const m = T3_NOTE.exec(text);
+  if (!m) return text;
+  const body = text.slice(m[0].length);
+  const agent = /^the agent in T3 thread ("[^"]*")/.exec(m[1]!);
+  const from = m[1]!.startsWith("this message came through T3 Code's tools") ? ""
+    : agent ? `[from T3 thread ${agent[1]}]`
+    : m[1]!.startsWith("scheduled task") ? "[from a T3 scheduled task]"
+    : m[0].trim();
+  return `${from} ${body}`.trim();
 }
 
 /** A slash command as the user typed it, or null. */
@@ -72,7 +94,8 @@ export function parseTranscript(path: string): Session {
     const ts = String(o.timestamp ?? "");
     if (typeof o.entrypoint === "string") s.entrypoint = o.entrypoint;
     if (o.agentName || o.teamName) s.isTeammate = true;
-    if (o.promptSource === "typed") s.hasTypedPrompt = true;
+    // T3 Code sends every prompt through the SDK, so its prompts are "sdk", not "typed".
+    if (o.promptSource === "typed" || (o.promptSource === "sdk" && o.entrypoint === "t3-code")) s.hasTypedPrompt = true;
     if (typeof o.cwd === "string") s.cwd = o.cwd;
     const blocks: Record<string, unknown>[] = Array.isArray(message.content)
       ? (message.content as Record<string, unknown>[]) : [{ type: "text", text: message.content ?? "" }];
@@ -81,7 +104,7 @@ export function parseTranscript(path: string): Session {
       for (const b of blocks) {
         if (b?.type === "tool_result") results.set(String(b.tool_use_id), { text: textOf(b.content), error: Boolean(b.is_error) });
       }
-      const text = textOf(message.content).trim();
+      const text = withoutT3Note(textOf(message.content).trim());
       if (!text || o.isMeta || o.isCompactSummary || o.isVisibleInTranscriptOnly) continue;
       const slash = slashCommand(text);
       if (slash) { if (slash !== "/clear") s.typed.push({ ts, text: slash }); continue; }
@@ -122,13 +145,15 @@ export function parseTranscript(path: string): Session {
     if (u.name === "Bash") bash.push({ ts: u.ts, command, result: r });
     const taskId = /^Command running in background with ID: (\w+)/.exec(r.text)?.[1];
     const isAgent = u.name === "Agent" || u.name === "Task";
-    const background = Boolean(u.input.run_in_background) || Boolean(taskId) || (isAgent && /^(Async agent launched|Spawned successfully)/.test(r.text));
+    const teammate = isAgent && /^Spawned successfully/.test(r.text);
+    const background = Boolean(u.input.run_in_background) || Boolean(taskId) || teammate || (isAgent && /^Async agent launched/.test(r.text));
     if (background && !finished.has(id) && !(taskId && finished.has(taskId))) {
       const output = /written to: (\S+?)\.? /.exec(r.text)?.[1];
       s.started.push({
         ts: u.ts, kind: isAgent ? "subagent" : "background command",
         what: String(u.input.description ?? u.input.name ?? ""), command: command || String(u.input.prompt ?? ""),
         ...(output ? { output } : {}),
+        ...(teammate ? { teammate: true as const } : {}),
       });
     }
     if (u.name === "Bash" && /\bgh (issue|pr) create\b/.test(command) && !r.error) {
@@ -148,4 +173,12 @@ export function parseTranscript(path: string): Session {
     if (TEST_RE.test(b.command)) { s.lastTest = { command: b.command, output: b.result.text, failed: b.result.error }; break; }
   }
   return s;
+}
+
+/**
+ * Background jobs that will report back with a <task-notification> and have not yet: what the
+ * status line waits on. Teammates are left out, since they never send one.
+ */
+export function pendingJobs(s: Session): number {
+  return s.started.filter((j) => !j.teammate).length;
 }

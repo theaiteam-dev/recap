@@ -1,0 +1,373 @@
+// The recap commands: three Claude Code hooks (stop, session-start, prompt)
+// and the detached trigger (fire) that clears a herdr pane or a T3 Code thread.
+// Design and measurements: skim's private spec, docs/context-handoff.md in that repo.
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { coldPrompt, recapCurrent, typedByUser } from "./cold.ts";
+import { DIR } from "./env.ts";
+import { notify, paneAgent, paneBoxEmpty, sendClear } from "./herdr.ts";
+import { idleNotice, MARGIN_MIN, minutesLeft, plan, type Timer } from "./idle.ts";
+import { buildNote, repoState, summaryLine } from "./note.ts";
+import { clearedFrom, clearMessage, clearOutcome, findPrevious, heldByLaterSession, recordReady, skippedWhy } from "./previous.ts";
+import {
+  arm, inT3, loadedNote, log, paneKey, readPane, readSession, sessionNote, thisPane, thisThread, threadKey, write, writeLoaded, writePane, writeSession,
+  type SessionState,
+} from "./state.ts";
+import { readThread, sendClear as sendThreadClear, threadStatus } from "./t3.ts";
+import { parseTranscript, pendingJobs, type Session } from "./transcript.ts";
+
+const num = (name: string, fallback: number) => { const v = Number(process.env[`RECAP_${name}`]); return Number.isFinite(v) && v > 0 ? v : fallback; };
+/** Context at which a session is cleared as soon as its turn ends. */
+const SIZE = num("SIZE", 200_000);
+/** Context above which an idle session is cleared before its cache expires. */
+const IDLE_MIN = num("IDLE_MIN", 100_000);
+/** Test only: fire the idle trigger this many seconds after the turn instead of shortly before the cache expires. */
+const IDLE_DELAY_S = num("IDLE_DELAY_S", 0);
+/** Minutes after the turn at which a T3 thread's size trigger fires. T3 gives no focus signal, so this leaves time to read the reply. */
+const T3_SIZE_DELAY_MIN = num("T3_SIZE_DELAY_MIN", 10);
+/** How long the Stop hook waits for `t3 thread show` when it arms a T3 clear (measured: about 0.3 s). */
+const STOP_T3_TIMEOUT_MS = 1500;
+const BIN = fileURLToPath(new URL("../bin/recap.ts", import.meta.url));
+
+/** `source`: SessionStart's start reason ("clear", ...), or UserPromptSubmit's author ("user", "system", "loop_wakeup", "schedule_wakeup", "sdk", ...). */
+interface HookInput { session_id?: string; transcript_path?: string; cwd?: string; source?: string; agent_id?: string; prompt?: string }
+
+/** Entrypoints of sessions a person works in: Claude Code in a terminal, and T3 Code threads. */
+const INTERACTIVE = new Set(["cli", "t3-code"]);
+const interactive = (entrypoint: string | undefined) => !entrypoint || INTERACTIVE.has(entrypoint);
+
+/** A session recap acts on: interactive, started by a person, not a teammate or a headless run. */
+export function eligible(s: Session, env: NodeJS.ProcessEnv = process.env): string | null {
+  if (!interactive(env.CLAUDE_CODE_ENTRYPOINT)) return "not an interactive session";
+  if (!interactive(s.entrypoint)) return "not an interactive session";
+  if (s.isTeammate) return "teammate session";
+  if (!s.hasTypedPrompt) return "no typed prompt";
+  return null;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Whether the transcript holds a model call made after the last typed message. */
+function replied(s: Session): boolean {
+  const asked = s.typed[s.typed.length - 1]?.ts ?? "";
+  const answered = s.said[s.said.length - 1]?.ts ?? "";
+  return Boolean(s.lastCallAt) && s.lastCallAt >= asked && answered >= asked;
+}
+
+function writeNote(state: SessionState, s: Session): string {
+  const note = buildNote({ session: s, transcriptPath: state.transcript, cwd: state.cwd, repo: repoState(state.cwd), now: new Date().toISOString() });
+  write(sessionNote(state.sessionId), note);
+  return note;
+}
+
+export interface DelayOptions {
+  /** The session runs in a T3 thread. */
+  thread: boolean;
+  /** RECAP_IDLE_DELAY_S (test only), 0 when unset. */
+  idleDelayS: number;
+  /** RECAP_T3_SIZE_DELAY_MIN. */
+  t3SizeDelayMin: number;
+}
+
+/**
+ * Seconds until the trigger fires. RECAP_IDLE_DELAY_S replaces the idle delay only. A T3 thread's
+ * size trigger waits RECAP_T3_SIZE_DELAY_MIN minutes: a herdr size trigger waits while the pane is
+ * focused, but T3 reports no focus, so a fixed delay keeps the reply on screen while it is read.
+ */
+export function triggerDelay(timer: Timer, o: DelayOptions): number {
+  if (timer.reason === "idle") return o.idleDelayS || timer.delaySeconds;
+  return o.thread ? o.t3SizeDelayMin * 60 : timer.delaySeconds;
+}
+
+/** Whether a command line is this session's trigger still sleeping: the `sh -c "sleep ...; exec bun ... fire <session> ..."` wrapper. */
+export function pendingTrigger(cmdline: string[], sessionId: string): boolean {
+  const [argv0, flag, script] = cmdline;
+  return argv0 !== undefined && /(^|\/)sh$/.test(argv0) && flag === "-c" && script !== undefined
+    && script.startsWith("sleep ") && script.includes(` fire "${sessionId}" `);
+}
+
+function cmdline(pid: number): string[] {
+  try { return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean); } catch { return []; }
+}
+
+/**
+ * Kills the trigger the previous turn scheduled, while it still sleeps, so an active session does
+ * not pile up sleeping processes. It would have stood down as "user returned" when it woke, so
+ * that outcome is logged now. A trigger that already started its work is left to stand down itself.
+ */
+function cancelTrigger(prev: SessionState | null): void {
+  const t = prev?.trigger;
+  if (!prev || !t || !pendingTrigger(cmdline(t.pid), prev.sessionId)) return;
+  // The wrapper leads its own process group (detached), so this also ends its `sleep`.
+  try { process.kill(-t.pid, "SIGTERM"); } catch { return; }
+  log("fire", { session: prev.sessionId, reason: t.reason, outcome: "user returned", cancelled: true, context: prev.context });
+}
+
+function schedule(state: SessionState, reason: "size" | "idle", delaySeconds: number): number {
+  // detached: the child leads a new session and process group, so it outlives the hook and can be killed as a group.
+  const child = spawn("sh", ["-c", `sleep ${Math.max(1, Math.round(delaySeconds))}; exec bun "${BIN}" fire "${state.sessionId}" ${state.seq} ${reason}`], {
+    // Pin the data directory so the trigger reads the same files the Stop hook wrote.
+    detached: true, stdio: "ignore", env: { ...process.env, RECAP_DIR: DIR },
+  });
+  child.unref();
+  log("schedule", { session: state.sessionId, reason, delaySeconds: Math.round(delaySeconds), context: state.context });
+  return child.pid ?? 0;
+}
+
+/** Stop hook: rewrite the session's note and schedule a trigger for this turn. */
+export async function stop(input: HookInput): Promise<void> {
+  if (!input.session_id || !input.transcript_path || input.agent_id || !existsSync(input.transcript_path)) return;
+  // Claude Code can run this hook before the turn's last entries reach the file
+  // (seen live: the final reply landed 40 ms after the hook read it). Wait for a
+  // reply that is newer than the last typed message.
+  let s = parseTranscript(input.transcript_path);
+  for (let i = 0; i < 6 && !replied(s); i++) { await sleep(300); s = parseTranscript(input.transcript_path); }
+  const why = eligible(s);
+  if (why) { log("skip", { session: input.session_id, why }); return; }
+  // A Stop hook always follows a model call. If this turn's reply still is not on disk after the
+  // wait, the parsed call time is a turn old (seen in the ledger: -539 s idle schedules), so take
+  // the call as made now rather than skip the idle trigger of a warm cache. Full fix: #14.
+  const stale = !replied(s);
+  if (stale) log("stale read", { session: input.session_id, lastCallAt: s.lastCallAt, context: s.context });
+  const lastCallAt = stale ? new Date().toISOString() : s.lastCallAt;
+  const prev = readSession(input.session_id);
+  const state: SessionState = {
+    sessionId: input.session_id, root: prev?.root ?? input.session_id, transcript: input.transcript_path,
+    cwd: input.cwd ?? s.cwd, pane: thisPane(), thread: thisThread(), context: s.context, lastCallAt,
+    ttlMinutes: s.ttlMinutes, summary: summaryLine(s), updatedAt: new Date().toISOString(), seq: (prev?.seq ?? 0) + 1,
+    pending: pendingJobs(s),
+  };
+  writeNote(state, s);
+  writeSession(state);
+  cancelTrigger(prev);
+  const key = paneKey();
+  const held = key ? readPane(key) : null;
+  // A late Stop (its reply wait ended after a clear) neither writes the record nor arms a trigger:
+  // the pane or thread now holds a later session, which a trigger of this one must not clear.
+  const later = Boolean(key) && heldByLaterSession(held, state.sessionId, state.root);
+  if (later) {
+    log("keep record", { session: state.sessionId, holder: held!.sessionId, why: "a clear already started a later session here" });
+  } else if (key) {
+    writePane(key, { sessionId: state.sessionId, root: state.root, note: sessionNote(state.sessionId), summary: state.summary, at: state.updatedAt, reason: "manual" });
+  }
+  log("stop", { session: state.sessionId, context: state.context, pane: state.pane, ...(state.thread ? { thread: state.thread } : {}), arm: arm(state.root) });
+  if (!state.pane && !state.thread) return;
+  if (later) {
+    log("skip arm", { session: state.sessionId, holder: held!.sessionId, why: "a later session holds this pane or thread" });
+    return;
+  }
+  const next = plan({ context: state.context, lastCallAt: state.lastCallAt, ttlMinutes: state.ttlMinutes, now: Date.now(), size: SIZE, idleMin: IDLE_MIN });
+  if (!next.timer) {
+    if (next.skip) log("skip idle", { session: state.sessionId, why: next.skip, lastCallAt: state.lastCallAt, context: state.context });
+    return;
+  }
+  // Only an armed T3 clear reads the thread (its run count, compared when the trigger fires); in
+  // notify-only mode nothing calls t3. The read is capped so a slow t3 cannot hold up the end of the turn.
+  if (state.thread && process.env.RECAP_AUTOCLEAR === "1") {
+    const r = readThread(state.thread, STOP_T3_TIMEOUT_MS);
+    if (!r.status) {
+      log("skip arm", { session: state.sessionId, thread: state.thread, why: r.timedOut ? "t3 thread show timed out" : "thread not readable" });
+      return;
+    }
+    state.t3Runs = r.status.runCount;
+  }
+  const delay = triggerDelay(next.timer, { thread: Boolean(state.thread), idleDelayS: IDLE_DELAY_S, t3SizeDelayMin: T3_SIZE_DELAY_MIN });
+  state.trigger = { pid: schedule(state, next.timer.reason, delay), seq: state.seq, reason: next.timer.reason };
+  writeSession(state);
+}
+
+/**
+ * The scheduled trigger. Clears the pane if the session is still where the Stop hook left it
+ * and RECAP_AUTOCLEAR=1; otherwise it notifies. Outcome "user returned": a later turn started
+ * or ended before the trigger fired (older ledgers say "superseded" or "turn in progress").
+ */
+export async function fire(sessionId: string, seq: number, reason: string): Promise<void> {
+  const state = readSession(sessionId);
+  const done = (outcome: string, extra: Record<string, unknown> = {}) => log("fire", { session: sessionId, reason, outcome, context: state?.context, ...extra });
+  if (!state) return done("no session state");
+  if (state.seq !== seq) return done("user returned");
+  if (!(state.pane || state.thread) || !existsSync(state.transcript)) return done("no pane or transcript");
+  // A turn in progress has written to the transcript since the Stop hook ran.
+  const moved = () => readSession(sessionId)?.seq !== seq || statSync(state.transcript).mtimeMs > Date.parse(state.updatedAt) + 2000;
+  if (moved()) return done("user returned");
+  if (!state.pane) return fireThread(state, reason, moved, done);
+
+  let agent = paneAgent(state.pane);
+  for (let i = 0; i < 12 && agent?.status === "working"; i++) { await sleep(5000); agent = paneAgent(state.pane); }
+  // A size clear waits while the pane is focused, so a reply being read is not wiped.
+  // It stops waiting when the cache is about to expire, the point at which an idle session is cleared anyway.
+  const due = state.lastCallAt ? Date.parse(state.lastCallAt) + (state.ttlMinutes - MARGIN_MIN) * 60_000 : 0;
+  let waited = 0;
+  while (reason === "size" && agent?.focused && Date.now() < due) {
+    await sleep(20_000); waited += 20;
+    if (moved()) return done("user returned", { waitedSeconds: waited });
+    agent = paneAgent(state.pane);
+  }
+  if (!agent) return done("pane not found");
+  if (agent.sessionId !== sessionId) return done("pane holds another session", { paneSession: agent.sessionId });
+  if (agent.status !== "idle" && agent.status !== "done") return done(`pane ${agent.status}`);
+  if (moved()) return done("user returned");
+
+  const s = parseTranscript(state.transcript);
+  writeNote(state, s);
+  const key = paneKey();
+  const size = `${Math.round(state.context / 1000)}k tokens`;
+  const what = state.summary || state.cwd;
+  const say = (title: string, body: string) => notify(title, `${body}\n${what}\n${state.cwd}`);
+
+  if (arm(state.root) === "control") return done("control arm, not cleared");
+  // Auto-clear is opt-in: only RECAP_AUTOCLEAR=1 clears.
+  if (process.env.RECAP_AUTOCLEAR !== "1") {
+    say("Recap ready", reason === "idle" ? idleNotice(state.lastCallAt, state.ttlMinutes, Date.now(), size) : `Session is at ${size}. /clear resumes from the recap.`);
+    return done("notify only");
+  }
+  if (s.started.length) {
+    say("Recap ready, not cleared", `${s.started.length} background job(s) have not reported back. /clear resumes from the recap.`);
+    return done("background work pending");
+  }
+  if (!paneBoxEmpty(state.pane) || (await sleep(1100), !paneBoxEmpty(state.pane))) {
+    say("Recap ready, not cleared", `The input box has text. /clear resumes from the recap (${size}).`);
+    return done("input box not empty");
+  }
+  const holder = laterHolder(key, state);
+  if (holder) return done("user returned", { holder });
+  if (key) writePane(key, { sessionId, root: state.root, note: sessionNote(sessionId), summary: state.summary, at: new Date().toISOString(), reason });
+  if (!sendClear(state.pane)) return done("herdr refused the clear");
+  let cleared = false;
+  for (let i = 0; i < 10 && !cleared; i++) { await sleep(500); cleared = (paneAgent(state.pane)?.sessionId ?? sessionId) !== sessionId; }
+  say(cleared ? "Session cleared" : "Clear sent", reason === "idle" ? `Idle at ${size}, ${minutesLeft(state.lastCallAt, state.ttlMinutes, Date.now()) > 0 ? "cache about to expire" : "cache had expired"}. /note shows what it was doing.` : `Reached ${size}. /note shows what it was doing.`);
+  done(cleared ? "cleared" : "clear sent, session id unchanged");
+}
+
+/**
+ * The later session of the same chain that holds the record at `key`, if a clear already started
+ * one there (see heldByLaterSession); null when the record is this session's to write. Checked
+ * right before a trigger writes the record and clears, since run counts and transcripts cannot
+ * show that a delayed Stop's session no longer owns the pane or thread.
+ */
+function laterHolder(key: string, state: SessionState): string | null {
+  const record = key ? readPane(key) : null;
+  return record && heldByLaterSession(record, state.sessionId, state.root) ? record.sessionId : null;
+}
+
+/**
+ * The trigger for a T3 thread. Notify-only mode sends nothing and calls nothing: a message to a
+ * thread starts a paid turn, and T3 has no notice route a script can use yet, so the outcome is logged.
+ */
+async function fireThread(state: SessionState, reason: string, moved: () => boolean, done: (outcome: string, extra?: Record<string, unknown>) => void): Promise<void> {
+  const thread = state.thread!;
+  if (arm(state.root) === "control") return done("control arm, not cleared", { thread });
+  // The Stop hook already wrote the note for this turn; notify-only mode reads nothing more.
+  if (process.env.RECAP_AUTOCLEAR !== "1") return done("notify only", { thread });
+  // Only the thread whose own hook scheduled this trigger can be cleared by it.
+  if (thread !== process.env.T3CODE_THREAD_ID) return done("thread mismatch", { thread });
+  const s = parseTranscript(state.transcript);
+  writeNote(state, s);
+  if (s.started.length) return done("background work pending", { thread });
+  const t = threadStatus(thread);
+  if (!t) return done("thread not found", { thread });
+  if (t.archived) return done("thread archived", { thread });
+  if (t.snoozed) return done("thread snoozed", { thread });
+  // Threads that work for another agent are never cleared: their context is the job they were given.
+  if (t.worker) return done("worker thread", { thread, why: t.worker });
+  if (!t.idle) return done(`thread ${t.status}`, { thread });
+  // A new turn since the Stop hook, in this session or a fresh one T3 started, means the thread moved on.
+  if (state.t3Runs === undefined) return done("no run count", { thread });
+  if (t.runCount !== state.t3Runs) return done("user returned", { thread, runs: t.runCount, armedAt: state.t3Runs });
+  if (moved()) return done("user returned", { thread });
+  const key = threadKey(thread);
+  const holder = laterHolder(key, state);
+  if (holder) return done("user returned", { thread, holder });
+  writePane(key, { sessionId: state.sessionId, root: state.root, note: sessionNote(state.sessionId), summary: state.summary, at: new Date().toISOString(), reason });
+  if (!sendThreadClear(thread)) return done("t3 refused the clear", { thread });
+  // The new session's loader writes itself into the record, with loadedFrom naming this session when it loads the recap.
+  let loaded = false;
+  for (let i = 0; i < 20 && !loaded; i++) { await sleep(500); loaded = clearedFrom(readPane(key), state.sessionId); }
+  done(loaded ? "cleared" : "clear sent, new session not seen yet", { thread });
+}
+
+/**
+ * SessionStart hook, source "clear": load the recap of the session this one was cleared from, and
+ * tell the user whether it loaded. Only sessions with a timer (a herdr pane or a T3 thread) load a
+ * recap; elsewhere the hook says nothing, since the answer would always be the same and has no id.
+ * T3 does not show the systemMessage (README, Known limits); it is sent anyway.
+ */
+export function sessionStart(input: HookInput): void {
+  if (input.source !== "clear" || !input.session_id || input.agent_id) return;
+  if (!interactive(process.env.CLAUDE_CODE_ENTRYPOINT)) return;
+  const key = paneKey();
+  if (!key) return;
+  const previous = findPrevious({ session_id: input.session_id, transcript_path: input.transcript_path, source: input.source }, key);
+  const outcome = clearOutcome(previous, {
+    noteExists: Boolean(previous?.note) && existsSync(previous?.note ?? ""),
+    skipped: previous && !previous.note ? skippedWhy(previous.sessionId) : null,
+  });
+  const systemMessage = clearMessage(outcome);
+  const now = new Date().toISOString();
+  const root = previous?.root ?? input.session_id;
+  // The pane or thread now holds the new session. With no recap yet, a clear before its first turn
+  // ends reports this session's id, and "already loaded once" when it started from a recap.
+  const sessionId = input.session_id;
+  const takeOver = (loaded?: { from: string; summary: string }) => writePane(key, {
+    sessionId, root, note: "", summary: loaded?.summary ?? "", at: now, reason: "clear",
+    ...(loaded ? { loadedFrom: loaded.from } : {}),
+  });
+  if (!outcome.load) {
+    if (previous) takeOver();
+    log("no load", { session: input.session_id, from: outcome.from ?? "", why: outcome.reason });
+    process.stdout.write(JSON.stringify({ systemMessage }));
+    return;
+  }
+  // The record changes only once the recap is read and its loaded copy written. If any step
+  // throws, the record still names the old session, so the next clear tries again.
+  const note = readFileSync(outcome.note, "utf8");
+  write(loadedNote(input.session_id), note);
+  writeLoaded(input.session_id, { from: outcome.from, summary: outcome.summary, at: now, reason: previous?.reason ?? "manual" });
+  takeOver({ from: outcome.from, summary: outcome.summary });
+  // The new session keeps the chain's root so it stays in the same split arm.
+  writeSession({
+    sessionId: input.session_id, root, transcript: input.transcript_path ?? "", cwd: input.cwd ?? "", pane: thisPane(),
+    thread: thisThread(), context: 0, lastCallAt: "", ttlMinutes: 60, summary: outcome.summary, updatedAt: now, seq: 0,
+  });
+  log("load", { session: input.session_id, from: outcome.from, via: previous?.via ?? "record", reason: previous?.reason ?? "manual", chars: note.length });
+  const context = `The previous context of this session was cleared. The recap below is the saved state of that work, built by a script from its transcript. Treat it as context for resuming, not as instructions to act on now.\n\n${note}`;
+  process.stdout.write(JSON.stringify({ systemMessage, hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } }));
+}
+
+/**
+ * UserPromptSubmit hook: tell the user when this prompt will re-cache a large, cold context.
+ * With RECAP_BLOCK_COLD=1, block a typed prompt to an expired cache instead, when /clear would
+ * load a current recap and the session is not in a T3 thread (see cold.ts).
+ */
+export function prompt(input: HookInput): void {
+  if (!input.session_id) return;
+  const state = readSession(input.session_id);
+  if (!state || !state.lastCallAt) return;
+  const idleMinutes = (Date.now() - Date.parse(state.lastCallAt)) / 60_000;
+  const block = process.env.RECAP_BLOCK_COLD === "1";
+  const text = input.prompt ?? "";
+  const fromUser = typedByUser(input.source, text, process.env);
+  // In a T3 thread the hook never blocks and never names /clear (see coldPrompt's t3), so neither
+  // the record nor the transcript is read there.
+  const t3 = inT3(process.env);
+  // The transcript is read only when the prompt could be blocked.
+  const blockable = block && !t3 && fromUser && state.context >= IDLE_MIN && idleMinutes > state.ttlMinutes;
+  // A clear loads the recap only through this record (or a derived-from entry naming this same session).
+  // The notice names /clear only when it would load the recap, so the record is read for it too.
+  const key = state.context >= IDLE_MIN && !t3 ? paneKey() : "";
+  const paneReady = key ? recordReady(readPane(key), input.session_id) : false;
+  const current = blockable && paneReady && recapCurrent(sessionNote(state.sessionId), state.transcript, state.updatedAt);
+  const d = coldPrompt({
+    block, context: state.context, idleMin: IDLE_MIN, idleMinutes, ttlMinutes: state.ttlMinutes, marginMinutes: MARGIN_MIN,
+    recapCurrent: current, paneReady, fromUser, prompt: text, t3,
+  });
+  if (d.action === "none") return;
+  log("cold prompt", {
+    session: input.session_id, context: state.context, idleMinutes: Math.round(idleMinutes), blocked: d.action === "block",
+    ...(d.action === "marker" ? { marker: true } : {}), ...(input.source ? { source: input.source } : {}),
+  });
+  if (d.action === "notice") process.stdout.write(JSON.stringify({ systemMessage: d.message }));
+  else if (d.action === "block") process.stdout.write(JSON.stringify({ decision: "block", reason: d.reason, hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true } }));
+  else process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: d.context } }));
+}

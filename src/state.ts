@@ -1,14 +1,15 @@
-// Files the handoff keeps under ~/.cache/skim-handoff (override with SKIM_HANDOFF_DIR):
+// Files recap keeps in its data directory (see dataDir in env.ts: RECAP_DIR, else ~/.cache/recap):
 //   sessions/<session>.md|.json   the current note and state of a live session, rewritten every turn
-//   panes/<pane>.json             which session and note a herdr pane holds, read when the pane is cleared
-//   loaded/<session>.md|.json     the note a cleared session started from, read by the handoff-note mod
+//   panes/<pane>.json             which session and note a herdr pane or T3 thread (t3--<thread>) holds, read when it is cleared
+//   loaded/<session>.md|.json     the note a cleared session started from, read by the recap-note mod
 //   ledger.jsonl                  one line per decision
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { DIR } from "./env.ts";
+import { inT3, recordKey, threadKey } from "./status.ts";
 
-export const DIR = process.env.SKIM_HANDOFF_DIR ?? join(homedir(), ".cache", "skim-handoff");
+export { DIR };
 
 export interface SessionState {
   sessionId: string;
@@ -17,6 +18,12 @@ export interface SessionState {
   transcript: string;
   cwd: string;
   pane: string;
+  /** T3 Code thread (T3CODE_THREAD_ID), when the session runs in T3 (then `pane` is empty). */
+  thread?: string;
+  /** The thread's run count when the Stop hook armed a T3 clear; another turn raises it. */
+  t3Runs?: number | undefined;
+  /** The trigger the last Stop hook scheduled, so the next Stop hook can cancel it while it still sleeps. */
+  trigger?: Trigger | undefined;
   context: number;
   lastCallAt: string;
   ttlMinutes: number;
@@ -24,9 +31,18 @@ export interface SessionState {
   updatedAt: string;
   /** Rises every Stop; a scheduled trigger only fires for the turn that scheduled it. */
   seq: number;
+  /** Background jobs started and not reported back when the recap was written. */
+  pending?: number;
 }
 
-export interface PaneState { sessionId: string; root: string; note: string; summary: string; at: string; reason: string; consumed?: boolean }
+/** A scheduled trigger: the detached `sh -c "sleep ...; exec bun recap.ts fire ..."` process. */
+export interface Trigger { pid: number; seq: number; reason: string }
+
+export interface PaneState {
+  sessionId: string; root: string; note: string; summary: string; at: string; reason: string; consumed?: boolean;
+  /** Set on the record of a session that started from a recap: the session that recap came from. */
+  loadedFrom?: string;
+}
 export interface Loaded { from: string; summary: string; at: string; reason: string }
 
 export const sessionNote = (id: string) => join(DIR, "sessions", `${id}.md`);
@@ -34,11 +50,18 @@ const sessionFile = (id: string) => join(DIR, "sessions", `${id}.json`);
 export const loadedNote = (id: string) => join(DIR, "loaded", `${id}.md`);
 const loadedFile = (id: string) => join(DIR, "loaded", `${id}.json`);
 
-/** herdr pane ids repeat across herdr sessions, so the key carries both. */
-export function paneKey(env: NodeJS.ProcessEnv = process.env): string {
-  const pane = env.HERDR_PANE_ID;
-  return pane ? `${env.HERDR_SESSION ?? "default"}--${pane}`.replace(/[^A-Za-z0-9_.-]/g, "_") : "";
-}
+export { inT3, threadKey };
+/** The T3 Code thread the session runs in, or "". */
+export const thisThread = (env: NodeJS.ProcessEnv = process.env) => (inT3(env) ? env.T3CODE_THREAD_ID ?? "" : "");
+/** The herdr pane the session runs in, or "" (also in a T3 thread started inside herdr). */
+export const thisPane = (env: NodeJS.ProcessEnv = process.env) => (inT3(env) ? "" : env.HERDR_PANE_ID ?? "");
+
+/**
+ * The record key for the place the session runs, used by the Stop hook, the trigger, the loader,
+ * the prompt hook and the recap-note mod alike (recordKey in status.ts): the T3 Code thread, else
+ * the herdr pane (pane ids repeat across herdr sessions, so the key carries both), else "" (no timer).
+ */
+export const paneKey = (env: NodeJS.ProcessEnv = process.env): string => recordKey(env);
 const paneFile = (key: string) => join(DIR, "panes", `${key}.json`);
 
 export function write(path: string, text: string): void {
@@ -65,8 +88,10 @@ export function log(event: string, fields: Record<string, unknown>): void {
   } catch { /* the ledger never fails a hook */ }
 }
 
-/** Split arm by the root session id: "clear" or "control". Everything is "clear" unless SKIM_HANDOFF_SPLIT=1. */
+/** Split arm by the root session id: "clear" or "control". Everything is "clear" unless RECAP_SPLIT=1. */
 export function arm(root: string, env: NodeJS.ProcessEnv = process.env): "clear" | "control" {
-  if (env.SKIM_HANDOFF_SPLIT !== "1") return "clear";
+  if (env.RECAP_SPLIT !== "1") return "clear";
+  // The hash input keeps its old "handoff:" prefix on purpose: changing it would move
+  // live chains of sessions from one arm to the other.
   return createHash("sha256").update(`handoff:${root}`).digest()[0]! % 2 === 0 ? "clear" : "control";
 }

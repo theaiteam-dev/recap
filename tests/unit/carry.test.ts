@@ -29,12 +29,13 @@ function own(minute: number, typed: string, said: string[], extra: Partial<Sessi
   return buildNote({ session, transcriptPath: `/t/${minute}.jsonl`, cwd: "/repo", repo: { branch: "", status: "", unpushed: "" }, now: ts(minute + 5) });
 }
 
-/** The recap a chain of sessions ends with: session i (1-based) says `facts[i-1]` and loads session i-1's recap. */
-function chain(facts: string[], size = 0): string {
+const FILLER = "p".repeat(2900); // buildNote clips each reply at 3,000 characters
+/** The recap a chain of sessions ends with: session i (1-based) says `facts[i-1]`, then `filler` long replies, and loads session i-1's recap. */
+function chain(facts: string[], filler = 0): string {
   let note = "";
   facts.forEach((fact, i) => {
     const loaded = i === 0 ? null : { from: id(i), text: note, path: `/data/loaded/${id(i + 1)}.md` };
-    note = composeNote(own(i * 10, `turn ${i + 1}`, [`${fact} ${"p".repeat(size)}`]), loaded).note;
+    note = composeNote(own(i * 10, `turn ${i + 1}`, [fact, ...Array.from({ length: filler }, () => FILLER)]), loaded).note;
   });
   return note;
 }
@@ -84,12 +85,12 @@ describe("carrySection", () => {
 
   test("the 20,000-character limit drops whole blocks, oldest first", () => {
     expect(CARRY_MAX).toBe(20_000);
-    const note = chain(["fact one", "fact two", "fact three", "fact four"], 8000); // each block ~8,400 characters
+    const note = chain(["fact one", "fact two", "fact three", "fact four"], 3); // each block ~9,300 characters
     const { blocks } = splitCarried(note);
     expect(blocks).toHaveLength(2);
     expect(blocks[0]).toContain("fact three");
     expect(blocks[1]).toContain("fact two");
-    for (const b of blocks) expect(b).toContain(`${"p".repeat(8000)}`); // whole, not cut
+    for (const b of blocks) expect(b.split(FILLER)).toHaveLength(4); // whole, not cut: all three long replies
     const section = note.slice(note.indexOf(CARRY_HEADING));
     expect(section.length).toBeLessThanOrEqual(CARRY_MAX);
   });
@@ -128,8 +129,9 @@ describe("fitRecap with a carried section", () => {
   });
 
   test("split: the carried section goes inline last, after files read, when there is room", () => {
-    const mine = own(10, "now", [`older ${"o".repeat(6000)}`, `newest ${"n".repeat(3000)}`], { read: new Map([["src/a.ts", 1]]) });
-    const note = `${mine.trimEnd()}\n\n${carried("The code word is CEDAR-4.", 2000)}`;
+    // Four long replies: the newest two fit, the third does not, which leaves room for the rest.
+    const mine = own(10, "now", [...Array.from({ length: 3 }, (_, i) => `older ${i} ${"o".repeat(2940)}`), `newest ${"n".repeat(2940)}`], { read: new Map([["src/a.ts", 1]]) });
+    const note = `${mine.trimEnd()}\n\n${carried("The code word is CEDAR-4.", 1500)}`;
     const out = fitRecap(PREAMBLE, note, PATH);
     expect(out.split).toBe(true);
     expect(out.context.length).toBeLessThanOrEqual(BUDGET);
@@ -156,8 +158,12 @@ describe("fitRecap with a carried section", () => {
     const mine = own(30, "now", Array.from({ length: 10 }, (_, i) => `reply ${i}: ${"m".repeat(1500)}`));
     const note = `${mine.trimEnd()}\n\n${carried("old reply that must not lead", 100)}`;
     const out = fitRecap(PREAMBLE, note, PATH);
-    expect(out.context).not.toContain("old reply that must not lead");
     expect(out.context).toContain("reply 9: ");
+    // The carried reply appears only inside the carried section, not among this session's messages.
+    const messages = out.context.slice(out.context.indexOf("## The most recent messages"), out.context.indexOf(CARRY_HEADING) >>> 0);
+    expect(messages).toContain("reply 9: ");
+    expect(messages).not.toContain("old reply that must not lead");
+    expect(out.context).not.toContain("] You: old reply that must not lead");
   });
 });
 

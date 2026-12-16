@@ -4,6 +4,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { type Carried, composeNote } from "./carry.ts";
 import { coldPrompt, recapCurrent, typedByUser } from "./cold.ts";
 import { DIR } from "./env.ts";
 import { notify, paneAgent, paneBoxEmpty, sendClear } from "./herdr.ts";
@@ -57,10 +58,17 @@ function replied(s: Session): boolean {
   return Boolean(s.lastCallAt) && s.lastCallAt >= asked && answered >= asked;
 }
 
-function writeNote(state: SessionState, s: Session): string {
-  const note = buildNote({ session: s, transcriptPath: state.transcript, cwd: state.cwd, repo: repoState(state.cwd), now: new Date().toISOString() });
+/**
+ * Writes the session's recap: its own part, then the recap it was loaded with (#28, carry.ts),
+ * from its copy in loaded/, which nothing rewrites. Returns what was carried, for the ledger.
+ */
+function writeNote(state: SessionState, s: Session): Carried {
+  const own = buildNote({ session: s, transcriptPath: state.transcript, cwd: state.cwd, repo: repoState(state.cwd), now: new Date().toISOString() });
+  const copy = loadedNote(state.sessionId);
+  const loaded = existsSync(copy) ? { from: readLoaded(state.sessionId)?.from ?? "unknown", text: readFileSync(copy, "utf8"), path: copy } : null;
+  const { note, carried } = composeNote(own, loaded);
   write(sessionNote(state.sessionId), note);
-  return note;
+  return carried;
 }
 
 export interface DelayOptions {
@@ -147,7 +155,7 @@ export async function stop(input: HookInput): Promise<void> {
     ttlMinutes: s.ttlMinutes, summary: summaryLine(s), updatedAt: new Date().toISOString(), seq: (prev?.seq ?? 0) + 1,
     pending: pendingJobs(s),
   };
-  writeNote(state, s);
+  const carried = writeNote(state, s);
   writeSession(state);
   cancelTrigger(prev);
   const key = paneKey();
@@ -160,7 +168,10 @@ export async function stop(input: HookInput): Promise<void> {
   } else if (key) {
     writePane(key, { sessionId: state.sessionId, root: state.root, note: sessionNote(state.sessionId), summary: state.summary, at: state.updatedAt, reason: "manual" });
   }
-  log("stop", { session: state.sessionId, context: state.context, pane: state.pane, ...(state.thread ? { thread: state.thread } : {}), arm: arm(state.root) });
+  log("stop", {
+    session: state.sessionId, context: state.context, pane: state.pane, ...(state.thread ? { thread: state.thread } : {}), arm: arm(state.root),
+    carried_hops: carried.hops, carried_chars: carried.chars,
+  });
   if (!state.pane && !state.thread) return;
   if (later) {
     log("skip arm", { session: state.sessionId, holder: held!.sessionId, why: "a later session holds this pane or thread" });

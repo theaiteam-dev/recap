@@ -4,8 +4,11 @@
 // recap whole when the complete string fits in BUDGET, and otherwise builds the inline part
 // itself, in this order: the header (working directory, branch, transcript, first request), the
 // session state (git, last test or build, files edited, work not reported finished, issues and
-// pull requests opened), then the newest messages, working back in time, then the files read.
+// pull requests opened), then the newest messages, working back in time, then the files read, then
+// the section carried from earlier sessions (#28), which goes inline only if there is room.
 // A last line points at the full recap and says how far back the left-out messages start.
+
+import { CARRY_HEADING } from "./note.ts";
 
 /** The most characters sent: under the 10,000 cap with room to spare. */
 export const BUDGET = 9500;
@@ -43,10 +46,15 @@ const STAMP = /^\[(\d{4}-\d\d-\d\d \d\d:\d\dZ|no time)\] /;
 function sections(note: string): { head: string; sections: Section[] } {
   const parts: string[][] = [[]];
   let fenced = false;
-  let inAssistant = false; // the assistant section is last, and its messages may hold "## " lines of their own
+  let inAssistant = false; // the assistant section comes late, and its messages may hold "## " lines of their own
+  let inCarried = false; // the carried section is last and holds whole recaps, with their own headings
   for (const line of note.split("\n")) {
     if (line.startsWith("```")) fenced = !fenced;
-    if (!fenced && !inAssistant && HEADINGS.some((h) => line.startsWith(h))) {
+    // A recap's own part never holds this exact line (src/carry.ts indents it), so it is the carried section.
+    if (!inCarried && line === CARRY_HEADING) {
+      parts.push([]);
+      inCarried = true;
+    } else if (!fenced && !inAssistant && !inCarried && HEADINGS.some((h) => line.startsWith(h))) {
       parts.push([]);
       inAssistant = line.startsWith(ASSISTANT_HEADING);
     }
@@ -87,7 +95,8 @@ function renderMessages(kept: Message[]): string {
 
 function pointer(path: string, leftOutFrom: string | undefined, leftOutSections: string[]): string {
   const from = leftOutFrom ? ` Read it if you need anything from ${leftOutFrom} or earlier` : " Read it if you need more detail";
-  const secs = leftOutSections.length ? `, or the sections left out here: ${leftOutSections.map((h) => h.replace(/^## /, "")).join("; ")}` : "";
+  const name = (h: string) => (h === CARRY_HEADING ? "Carried from earlier sessions" : h.replace(/^## /, ""));
+  const secs = leftOutSections.length ? `, or the sections left out here: ${leftOutSections.map(name).join("; ")}` : "";
   return `Older detail is in \`${path}\`.${from}${secs}.`;
 }
 
@@ -107,7 +116,8 @@ export function fitRecap(preamble: string, note: string, path: string, budget = 
   const { head, sections: secs } = sections(note);
   const first = secs.filter((s) => s.heading.startsWith("## The user's first request"));
   const state = STATE_HEADINGS.flatMap((h) => secs.filter((s) => s.heading.startsWith(h)));
-  const low = LOW_HEADINGS.flatMap((h) => secs.filter((s) => s.heading.startsWith(h)));
+  // Lowest priority: files read, then the carried section.
+  const low = [...LOW_HEADINGS.flatMap((h) => secs.filter((s) => s.heading.startsWith(h))), ...secs.filter((s) => s.heading === CARRY_HEADING)];
   const all = messages(secs);
   const known = new Set([...first, ...state, ...low]);
   const other = secs.filter((s) => !known.has(s) && !s.heading.startsWith(USER_HEADING) && !s.heading.startsWith(ASSISTANT_HEADING));

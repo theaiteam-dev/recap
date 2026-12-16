@@ -1,6 +1,6 @@
 // Files recap keeps in its data directory (see dataDir in env.ts: RECAP_DIR, else ~/.cache/recap):
 //   sessions/<session>.md|.json   the current note and state of a live session, rewritten every turn
-//   panes/<pane>.json             which session and note a herdr pane holds, read when the pane is cleared
+//   panes/<pane>.json             which session and note a herdr pane or T3 thread (t3--<thread>) holds, read when it is cleared
 //   loaded/<session>.md|.json     the note a cleared session started from, read by the recap-note mod
 //   ledger.jsonl                  one line per decision
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -17,6 +17,10 @@ export interface SessionState {
   transcript: string;
   cwd: string;
   pane: string;
+  /** T3 Code thread (T3CODE_THREAD_ID), when the session runs in T3 and not in a herdr pane. */
+  thread?: string;
+  /** The thread's run count when the Stop hook armed a T3 clear; another turn raises it. */
+  t3Runs?: number | undefined;
   context: number;
   lastCallAt: string;
   ttlMinutes: number;
@@ -34,10 +38,17 @@ const sessionFile = (id: string) => join(DIR, "sessions", `${id}.json`);
 export const loadedNote = (id: string) => join(DIR, "loaded", `${id}.md`);
 const loadedFile = (id: string) => join(DIR, "loaded", `${id}.json`);
 
-/** herdr pane ids repeat across herdr sessions, so the key carries both. */
+const safe = (key: string) => key.replace(/[^A-Za-z0-9_.-]/g, "_");
+export const threadKey = (thread: string) => safe(`t3--${thread}`);
+
+/**
+ * The record key for the place the session runs: the herdr pane (pane ids repeat across herdr
+ * sessions, so the key carries both), else the T3 Code thread, else "" (no timer).
+ */
 export function paneKey(env: NodeJS.ProcessEnv = process.env): string {
   const pane = env.HERDR_PANE_ID;
-  return pane ? `${env.HERDR_SESSION ?? "default"}--${pane}`.replace(/[^A-Za-z0-9_.-]/g, "_") : "";
+  if (pane) return safe(`${env.HERDR_SESSION ?? "default"}--${pane}`);
+  return env.T3CODE_THREAD_ID ? threadKey(env.T3CODE_THREAD_ID) : "";
 }
 const paneFile = (key: string) => join(DIR, "panes", `${key}.json`);
 

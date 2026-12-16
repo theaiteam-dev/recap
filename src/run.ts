@@ -184,7 +184,7 @@ export function prompt(input: HookInput): void {
   const idleMinutes = (Date.now() - Date.parse(state.lastCallAt)) / 60_000;
   const block = setting("BLOCK_COLD") === "1";
   const text = input.prompt ?? "";
-  const fromUser = typedByUser(input.source, text);
+  const fromUser = typedByUser(input.source, text, process.env.CLAUDE_CODE_ENTRYPOINT);
   // The pane record and the transcript are read only when the prompt could be blocked.
   const blockable = block && fromUser && state.context >= IDLE_MIN && idleMinutes > state.ttlMinutes;
   const key = blockable ? paneKey() : "";

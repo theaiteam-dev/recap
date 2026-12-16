@@ -53,8 +53,12 @@ const HARNESS_TAG = /^\s*<(task-notification|teammate-message|agent-message|cros
  * Whether a person typed the prompt. UserPromptSubmit also runs for /loop and scheduled wakeups,
  * background task reports and messages from other sessions; blocking those would lose them.
  * Without a `source` (older Claude Code), a prompt that starts with a harness tag counts as machine-sent.
+ * In a T3 Code session (`entrypoint` t3-code), an "sdk" prompt without T3's tools prefix counts as typed.
  */
-export function typedByUser(source: string | undefined, prompt: string): boolean {
+export function typedByUser(source: string | undefined, prompt: string, entrypoint?: string): boolean {
+  // T3 Code runs Claude through the Agent SDK, so a prompt typed in its composer arrives as "sdk".
+  // Messages sent through T3's tools (other agents, scripts) carry the T3 prefix line and are not typed.
+  if (source === "sdk" && entrypoint === "t3-code") return !T3_PREFIX.test(prompt) && !HARNESS_TAG.test(prompt);
   if (source !== undefined) return source === "user";
   return !HARNESS_TAG.test(prompt);
 }

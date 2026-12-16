@@ -82,6 +82,11 @@ test("a prompt counts as typed by the user only when the source says user, or no
   expect(typedByUser("user", "fix it")).toBe(true);
   for (const source of ["system", "loop_wakeup", "schedule_wakeup", "sdk", "poll_event"]) expect(typedByUser(source, "fix it")).toBe(false);
   expect(typedByUser(undefined, "fix it")).toBe(true);
+  // T3 Code: composer prompts arrive as "sdk"; messages through T3's tools carry the prefix.
+  expect(typedByUser("sdk", "fix it", "t3-code")).toBe(true);
+  expect(typedByUser("sdk", `${T3}fix it`, "t3-code")).toBe(false);
+  expect(typedByUser("sdk", "<task-notification>\n</task-notification>", "t3-code")).toBe(false);
+  expect(typedByUser("sdk", "fix it", "sdk-ts")).toBe(false);
   expect(typedByUser(undefined, "<task-notification>\n<task-id>a</task-id>\n</task-notification>")).toBe(false);
   expect(typedByUser(undefined, "<teammate-message teammate_id=\"x\">hi</teammate-message>")).toBe(false);
   expect(typedByUser(undefined, "<agent-message from=\"x\">hi</agent-message>")).toBe(false);

@@ -34,6 +34,11 @@ export interface ReadinessInput {
   /** When the prompt cache expires, in ms, if the caller knows it better than the state does. */
   cacheExpiresAt?: number | undefined;
   now: number;
+  /**
+   * Whether this session runs in a herdr pane or a T3 thread (from its environment). Used when there
+   * is no state file yet: false means no line, since /clear loads nothing there. Undefined: assume yes.
+   */
+  inPaneOrThread?: boolean | undefined;
   /** The line shows only at or above this context. */
   idleMin: number;
   /** Minutes before expiry at which the cache counts as about to expire. */
@@ -71,6 +76,7 @@ export function readiness(input: ReadinessInput): Readiness | null {
   const context = input.context ?? state?.context ?? 0
   if (context < idleMin) return null
   if (state && nowhere(state)) return null
+  if (!state && input.inPaneOrThread === false) return null
   const margin = input.marginMin ?? 5
   if (input.busy) return { name: 'running', line: 'recap updates when this turn ends' }
   if (!state || state.seq < 1 || !state.updatedAt) return { name: 'none', line: 'no recap for this session' }

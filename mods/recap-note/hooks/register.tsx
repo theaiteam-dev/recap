@@ -83,6 +83,7 @@ const showStatus = async ($: any) => {
       busy: isTurnRunning(info.state?.status),
       cacheExpiresAt: usage.promptCache?.expiresAt,
       now,
+      inPaneOrThread: Boolean((await $.env.get('HERDR_PANE_ID')) || (await $.env.get('T3CODE_THREAD_ID'))),
       idleMin: min,
     })
     $.ui.status(status?.line)

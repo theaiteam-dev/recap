@@ -86,6 +86,11 @@ describe("readiness line", () => {
     expect(r).toEqual({ name: "none", line: "no recap for this session" });
   });
 
+  test("no state file outside a herdr pane and a T3 thread: no line", () => {
+    expect(readiness({ state: null, context: 150_000, now: minutesAfterCall(1), idleMin: IDLE_MIN, inPaneOrThread: false })).toBeNull();
+    expect(readiness({ state: null, context: 150_000, now: minutesAfterCall(1), idleMin: IDLE_MIN, inPaneOrThread: true })?.name).toBe("none");
+  });
+
   test("none: a session started from a clear that has not ended a turn", () => {
     const r = readiness({ state: state("state-after-clear"), context: 120_000, now: minutesAfterCall(1), idleMin: IDLE_MIN });
     expect(r?.name).toBe("none");

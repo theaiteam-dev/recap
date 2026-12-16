@@ -1,12 +1,17 @@
-import { expect, test } from "bun:test";
-import { mkdtempSync, utimesSync, writeFileSync } from "node:fs";
+import { afterAll, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { coldPrompt, MARKER, recapCurrent, type ColdPromptInput } from "../../src/cold.ts";
+import { coldPrompt, MARKER, recapCurrent, stripT3Prefix, typedByUser, type ColdPromptInput } from "../../src/cold.ts";
+
+const dirs: string[] = [];
+afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
 
 const cold: ColdPromptInput = {
-  block: true, context: 150_000, idleMin: 100_000, idleMinutes: 120, ttlMinutes: 60, marginMinutes: 5, recapCurrent: true, prompt: "fix the login bug",
+  block: true, context: 150_000, idleMin: 100_000, idleMinutes: 120, ttlMinutes: 60, marginMinutes: 5,
+  recapCurrent: true, paneReady: true, fromUser: true, prompt: "fix the login bug",
 };
+const NOTICE = "recap: the cache is cold (120 min idle) and this session holds 150k tokens. This prompt re-caches all of it. /clear resumes from the recap instead.";
 
 test("a cold cache with a current recap blocks, and the reason names the idle time, the size, /clear and the prompt", () => {
   const d = coldPrompt(cold);
@@ -15,24 +20,40 @@ test("a cold cache with a current recap blocks, and the reason names the idle ti
   expect(d.reason).toContain("120 min idle");
   expect(d.reason).toContain("150k tokens");
   expect(d.reason).toContain("/clear");
-  expect(d.reason).toContain("fix the login bug");
-  expect(d.reason).toContain(MARKER);
-  expect(MARKER.startsWith("!")).toBe(false); // "!" opens shell mode in Claude Code, so it cannot start a typed prompt
+  expect(d.reason).toContain("start it with ++");
+  expect(d.reason.endsWith("Your prompt:\nfix the login bug")).toBe(true);
 });
 
 test("a warm cache does not block or warn", () => {
   expect(coldPrompt({ ...cold, idleMinutes: 30 }).action).toBe("none");
-  // The cache counts as cold from 5 minutes before the lifetime ends.
   expect(coldPrompt({ ...cold, idleMinutes: 55 }).action).toBe("none");
-  expect(coldPrompt({ ...cold, idleMinutes: 56 }).action).toBe("block");
+});
+
+test("in the last 5 minutes of the cache lifetime the prompt gets the notice, not a block: the cache is still warm", () => {
+  expect(coldPrompt({ ...cold, idleMinutes: 56 }).action).toBe("notice");
+  expect(coldPrompt({ ...cold, idleMinutes: 60 }).action).toBe("notice");
+  expect(coldPrompt({ ...cold, idleMinutes: 60.1 }).action).toBe("block");
+});
+
+test("a 5-minute cache is not blocked seconds after the reply, only after it has expired", () => {
+  const five = { ...cold, ttlMinutes: 5 };
+  expect(coldPrompt({ ...five, idleMinutes: 0.1 }).action).not.toBe("block");
+  expect(coldPrompt({ ...five, idleMinutes: 4.9 }).action).not.toBe("block");
+  expect(coldPrompt({ ...five, idleMinutes: 6 }).action).toBe("block");
 });
 
 test("a context under the idle minimum does not block or warn", () => {
   expect(coldPrompt({ ...cold, context: 99_000 }).action).toBe("none");
 });
 
-test("no current recap falls back to the notice", () => {
-  expect(coldPrompt({ ...cold, recapCurrent: false }).action).toBe("notice");
+test("no current recap, or no pane record /clear would load, falls back to the notice", () => {
+  expect(coldPrompt({ ...cold, recapCurrent: false })).toEqual({ action: "notice", message: NOTICE });
+  expect(coldPrompt({ ...cold, paneReady: false })).toEqual({ action: "notice", message: NOTICE });
+});
+
+test("a prompt not typed by the user gets the notice, not a block", () => {
+  expect(coldPrompt({ ...cold, fromUser: false })).toEqual({ action: "notice", message: NOTICE });
+  expect(coldPrompt({ ...cold, fromUser: false, prompt: `${MARKER} x` }).action).toBe("notice");
 });
 
 test("a prompt starting with the marker goes through", () => {
@@ -41,14 +62,36 @@ test("a prompt starting with the marker goes through", () => {
   expect(coldPrompt({ ...cold, prompt: `send it ${MARKER}` }).action).toBe("block");
 });
 
-test("with the setting off, a cold prompt gets the notice only", () => {
-  const d = coldPrompt({ ...cold, block: false });
-  expect(d.action).toBe("notice");
-  if (d.action === "notice") expect(d.message).toContain("/clear");
+test("with the setting off, a cold prompt gets the same notice as before blocking existed", () => {
+  expect(coldPrompt({ ...cold, block: false })).toEqual({ action: "notice", message: NOTICE });
+  expect(coldPrompt({ ...cold, block: false, prompt: `${MARKER} x` })).toEqual({ action: "notice", message: NOTICE });
+});
+
+const T3 = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n";
+
+test("the T3 Code prefix line is removed before the marker check and from the echoed prompt", () => {
+  expect(stripT3Prefix(`${T3}fix the login bug`)).toBe("fix the login bug");
+  expect(stripT3Prefix("fix the login bug")).toBe("fix the login bug");
+  expect(coldPrompt({ ...cold, prompt: `${T3}${MARKER} go` }).action).toBe("marker");
+  const d = coldPrompt({ ...cold, prompt: `${T3}fix the login bug` });
+  expect(d.action === "block" && d.reason).toContain("Your prompt:\nfix the login bug");
+  expect(d.action === "block" && d.reason).not.toContain("T3 Code:");
+});
+
+test("a prompt counts as typed by the user only when the source says user, or no source is given and it has no harness tag", () => {
+  expect(typedByUser("user", "fix it")).toBe(true);
+  for (const source of ["system", "loop_wakeup", "schedule_wakeup", "sdk", "poll_event"]) expect(typedByUser(source, "fix it")).toBe(false);
+  expect(typedByUser(undefined, "fix it")).toBe(true);
+  expect(typedByUser(undefined, "<task-notification>\n<task-id>a</task-id>\n</task-notification>")).toBe(false);
+  expect(typedByUser(undefined, "<teammate-message teammate_id=\"x\">hi</teammate-message>")).toBe(false);
+  expect(typedByUser(undefined, "<agent-message from=\"x\">hi</agent-message>")).toBe(false);
+  expect(typedByUser(undefined, "<cross-session-message from=\"x\">hi</cross-session-message>")).toBe(false);
+  expect(typedByUser(undefined, "<channel source=\"x\">hi</channel>")).toBe(false);
 });
 
 function files(noteExists: boolean) {
   const dir = mkdtempSync(join(tmpdir(), "recap-cold-"));
+  dirs.push(dir);
   const note = join(dir, "s.md");
   const transcript = join(dir, "t.jsonl");
   if (noteExists) writeFileSync(note, "recap");
@@ -63,7 +106,8 @@ test("the recap is current when the note exists and the transcript was not writt
   expect(recapCurrent(note, transcript, "2026-12-16T10:00:00.000Z")).toBe(true);
 });
 
-const line = (type: string, timestamp: string) => JSON.stringify({ type, timestamp, message: { content: "x" } });
+const line = (type: string, timestamp: string, extra: Record<string, unknown> = {}, content: unknown = "x") =>
+  JSON.stringify({ type, timestamp, message: { content }, ...extra });
 
 test("the recap stays current when only bookkeeping or a blocked-prompt line was written after the Stop hook", () => {
   const { note, transcript } = files(true);
@@ -71,6 +115,17 @@ test("the recap stays current when only bookkeeping or a blocked-prompt line was
     JSON.stringify({ type: "system", subtype: "informational", timestamp: "2026-12-16T10:05:00.000Z", content: "UserPromptSubmit operation blocked by hook" }),
     JSON.stringify({ type: "mode" })].join("\n"));
   setMtime(transcript, "2026-12-16T10:05:00.000Z");
+  expect(recapCurrent(note, transcript, "2026-12-16T10:00:00.000Z")).toBe(true);
+});
+
+test("the recap stays current after a local command such as /context while idle", () => {
+  const { note, transcript } = files(true);
+  writeFileSync(transcript, [line("assistant", "2026-12-16T09:59:30.000Z"),
+    line("user", "2026-12-16T10:05:00.000Z", { isMeta: true }, "<local-command-caveat>Caveat: ...</local-command-caveat>"),
+    line("user", "2026-12-16T10:05:00.100Z", {}, "<command-name>/context</command-name>\n<command-message>context</command-message>\n<command-args></command-args>"),
+    line("user", "2026-12-16T10:05:00.200Z", {}, "<local-command-stdout>Context usage 150k</local-command-stdout>"),
+  ].join("\n"));
+  setMtime(transcript, "2026-12-16T10:05:00.200Z");
   expect(recapCurrent(note, transcript, "2026-12-16T10:00:00.000Z")).toBe(true);
 });
 

@@ -4,7 +4,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { coldPrompt, isCold, recapCurrent } from "./cold.ts";
+import { coldPrompt, recapCurrent, typedByUser } from "./cold.ts";
 import { DIR, setting } from "./env.ts";
 import { notify, paneAgent, paneBoxEmpty, sendClear } from "./herdr.ts";
 import { idleNotice, MARGIN_MIN, minutesLeft, plan } from "./idle.ts";
@@ -22,6 +22,7 @@ const SIZE = num("SIZE", 200_000);
 const IDLE_MIN = num("IDLE_MIN", 100_000);
 const BIN = fileURLToPath(new URL("../bin/recap.ts", import.meta.url));
 
+/** `source`: SessionStart's start reason ("clear", ...), or UserPromptSubmit's author ("user", "system", "loop_wakeup", "schedule_wakeup", "sdk", ...). */
 interface HookInput { session_id?: string; transcript_path?: string; cwd?: string; source?: string; agent_id?: string; prompt?: string }
 
 /** A session recap acts on: interactive, started by a person, not a teammate or a headless run. */
@@ -173,7 +174,8 @@ export function sessionStart(input: HookInput): void {
 
 /**
  * UserPromptSubmit hook: tell the user when this prompt will re-cache a large, cold context.
- * With RECAP_BLOCK_COLD=1 and a current recap, block it instead (see cold.ts).
+ * With RECAP_BLOCK_COLD=1, block a typed prompt to an expired cache instead, when /clear would
+ * load a current recap (see cold.ts).
  */
 export function prompt(input: HookInput): void {
   if (!input.session_id) return;
@@ -181,15 +183,24 @@ export function prompt(input: HookInput): void {
   if (!state || !state.lastCallAt) return;
   const idleMinutes = (Date.now() - Date.parse(state.lastCallAt)) / 60_000;
   const block = setting("BLOCK_COLD") === "1";
-  // Reading the transcript is only needed when the prompt could be blocked.
-  const current = block && state.context >= IDLE_MIN && isCold(idleMinutes, state.ttlMinutes, MARGIN_MIN)
-    && recapCurrent(sessionNote(state.sessionId), state.transcript, state.updatedAt);
+  const text = input.prompt ?? "";
+  const fromUser = typedByUser(input.source, text);
+  // The pane record and the transcript are read only when the prompt could be blocked.
+  const blockable = block && fromUser && state.context >= IDLE_MIN && idleMinutes > state.ttlMinutes;
+  const key = blockable ? paneKey() : "";
+  const pane = key ? readPane(key) : null;
+  // sessionStart loads the recap only through this record.
+  const paneReady = Boolean(pane && !pane.consumed && pane.sessionId === input.session_id);
+  const current = blockable && paneReady && recapCurrent(sessionNote(state.sessionId), state.transcript, state.updatedAt);
   const d = coldPrompt({
     block, context: state.context, idleMin: IDLE_MIN, idleMinutes, ttlMinutes: state.ttlMinutes, marginMinutes: MARGIN_MIN,
-    recapCurrent: current, prompt: input.prompt ?? "",
+    recapCurrent: current, paneReady, fromUser, prompt: text,
   });
   if (d.action === "none") return;
-  log("cold prompt", { session: input.session_id, context: state.context, idleMinutes: Math.round(idleMinutes), blocked: d.action === "block", ...(d.action === "marker" ? { marker: true } : {}) });
+  log("cold prompt", {
+    session: input.session_id, context: state.context, idleMinutes: Math.round(idleMinutes), blocked: d.action === "block",
+    ...(d.action === "marker" ? { marker: true } : {}), ...(input.source ? { source: input.source } : {}),
+  });
   if (d.action === "notice") process.stdout.write(JSON.stringify({ systemMessage: d.message }));
   else if (d.action === "block") process.stdout.write(JSON.stringify({ decision: "block", reason: d.reason, hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true } }));
   else process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: d.context } }));

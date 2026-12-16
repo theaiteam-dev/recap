@@ -6,7 +6,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { DIR, setting } from "./env.ts";
 import { notify, paneAgent, paneBoxEmpty, sendClear } from "./herdr.ts";
-import { idleNotice, MARGIN_MIN, plan } from "./idle.ts";
+import { idleNotice, MARGIN_MIN, minutesLeft, plan } from "./idle.ts";
 import { buildNote, repoState, summaryLine } from "./note.ts";
 import {
   arm, loadedNote, log, paneKey, readPane, readSession, sessionNote, write, writeLoaded, writePane, writeSession,
@@ -66,10 +66,16 @@ export async function stop(input: HookInput): Promise<void> {
   for (let i = 0; i < 6 && !replied(s); i++) { await sleep(300); s = parseTranscript(input.transcript_path); }
   const why = eligible(s);
   if (why) { log("skip", { session: input.session_id, why }); return; }
+  // A Stop hook always follows a model call. If this turn's reply still is not on disk after the
+  // wait, the parsed call time is a turn old (seen in the ledger: -539 s idle schedules), so take
+  // the call as made now rather than skip the idle trigger of a warm cache. Full fix: #14.
+  const stale = !replied(s);
+  if (stale) log("stale read", { session: input.session_id, lastCallAt: s.lastCallAt, context: s.context });
+  const lastCallAt = stale ? new Date().toISOString() : s.lastCallAt;
   const prev = readSession(input.session_id);
   const state: SessionState = {
     sessionId: input.session_id, root: prev?.root ?? input.session_id, transcript: input.transcript_path,
-    cwd: input.cwd ?? s.cwd, pane: process.env.HERDR_PANE_ID ?? "", context: s.context, lastCallAt: s.lastCallAt,
+    cwd: input.cwd ?? s.cwd, pane: process.env.HERDR_PANE_ID ?? "", context: s.context, lastCallAt,
     ttlMinutes: s.ttlMinutes, summary: summaryLine(s), updatedAt: new Date().toISOString(), seq: (prev?.seq ?? 0) + 1,
   };
   writeNote(state, s);
@@ -80,8 +86,7 @@ export async function stop(input: HookInput): Promise<void> {
   if (!state.pane) return;
   const next = plan({ context: state.context, lastCallAt: state.lastCallAt, ttlMinutes: state.ttlMinutes, now: Date.now(), size: SIZE, idleMin: IDLE_MIN });
   if (next.timer) schedule(state, next.timer.reason, next.timer.delaySeconds);
-  // replied false: the hook gave up waiting for this turn's reply, so lastCallAt may be a turn old.
-  else if (next.skip) log("skip idle", { session: state.sessionId, why: next.skip, lastCallAt: state.lastCallAt, context: state.context, replied: replied(s) });
+  else if (next.skip) log("skip idle", { session: state.sessionId, why: next.skip, lastCallAt: state.lastCallAt, context: state.context });
 }
 
 /**
@@ -140,7 +145,7 @@ export async function fire(sessionId: string, seq: number, reason: string): Prom
   if (!sendClear(state.pane)) return done("herdr refused the clear");
   let cleared = false;
   for (let i = 0; i < 10 && !cleared; i++) { await sleep(500); cleared = (paneAgent(state.pane)?.sessionId ?? sessionId) !== sessionId; }
-  say(cleared ? "Session cleared" : "Clear sent", reason === "idle" ? `Idle at ${size}, cache about to expire. /note shows what it was doing.` : `Reached ${size}. /note shows what it was doing.`);
+  say(cleared ? "Session cleared" : "Clear sent", reason === "idle" ? `Idle at ${size}, ${minutesLeft(state.lastCallAt, state.ttlMinutes, Date.now()) > 0 ? "cache about to expire" : "cache had expired"}. /note shows what it was doing.` : `Reached ${size}. /note shows what it was doing.`);
   done(cleared ? "cleared" : "clear sent, session id unchanged");
 }
 

@@ -5,8 +5,8 @@
 //   recap prompt          UserPromptSubmit hook
 //   recap fire <session> <seq> <size|idle>   scheduled by the Stop hook
 //   recap note <transcript.jsonl>            print the recap for a transcript
-// The triggers notify only. They clear the pane only when RECAP_AUTOCLEAR=1
-// (legacy SKIM_HANDOFF_AUTOCLEAR=1); unset or any other value means notify.
+// The triggers notify unless RECAP_AUTOCLEAR=1 (legacy SKIM_HANDOFF_AUTOCLEAR=1), which lets
+// them clear the pane. Unset, 0 or any other value means notify.
 import { buildNote, repoState } from "../src/note.ts";
 import { fire, prompt, sessionStart, stop } from "../src/run.ts";
 import { log } from "../src/state.ts";
@@ -29,7 +29,7 @@ try {
     process.stdout.write(buildNote({ session: s, transcriptPath: args[0] ?? "", cwd, repo: repoState(cwd), now: new Date().toISOString() }));
   } else {
     console.error("usage: recap stop|session-start|prompt|fire <session> <seq> <reason>|note <transcript>\n" +
-      "The triggers notify only; RECAP_AUTOCLEAR=1 lets them clear the pane.");
+      "The triggers notify unless RECAP_AUTOCLEAR=1, which lets them clear the pane.");
     process.exit(2);
   }
 } catch (error) {

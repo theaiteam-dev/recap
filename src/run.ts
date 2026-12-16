@@ -15,6 +15,7 @@ import {
   arm, inT3, loadedNote, log, paneKey, readPane, readSession, sessionNote, thisPane, thisThread, threadKey, write, writeLoaded, writePane, writeSession,
   type SessionState,
 } from "./state.ts";
+import { freshRun, t3StatePath } from "./t3state.ts";
 import { readThread, sendClear as sendThreadClear, threadStatus } from "./t3.ts";
 import { parseTranscript, pendingJobs, type Session } from "./transcript.ts";
 
@@ -297,15 +298,37 @@ async function fireThread(state: SessionState, reason: string, moved: () => bool
 const LOAD_PREAMBLE = "The previous context of this session was cleared. The recap below is the saved state of that work, built by a script from its transcript. Treat it as context for resuming, not as instructions to act on now.";
 
 export function sessionStart(input: HookInput): void {
-  if (input.source !== "clear" || !input.session_id || input.agent_id) return;
+  const startup = input.source === "startup";
+  if ((input.source !== "clear" && !startup) || !input.session_id || input.agent_id) return;
   if (!interactive(process.env.CLAUDE_CODE_ENTRYPOINT)) return;
+  // startup loads only in a T3 thread, and only for a fresh-context run (see t3state.ts).
+  if (startup && (process.env.CLAUDE_CODE_ENTRYPOINT !== "t3-code" || !process.env.T3CODE_THREAD_ID)) return;
   const key = paneKey();
   if (!key) return;
-  const previous = findPrevious({ session_id: input.session_id, transcript_path: input.transcript_path, source: input.source }, key);
+  let previous = findPrevious({ session_id: input.session_id, transcript_path: input.transcript_path, source: input.source }, key);
+  let run = "";
+  if (startup) {
+    // A new thread's first session, or a record that already names this session: nothing to load.
+    if (!previous) return;
+    const fresh = freshRun(process.env.T3CODE_THREAD_ID ?? "", t3StatePath());
+    if (!fresh.fresh) {
+      log("no load", { session: input.session_id, from: previous.sessionId, why: fresh.why, source: "startup", ...(fresh.run ? { run: fresh.run } : {}) });
+      return;
+    }
+    run = fresh.run;
+    // A start-up retry: T3 reopened the same run under a new session id. The session the record
+    // names took the recap but never reached a Stop, so no model call saw it: load it again.
+    const loadedFrom = previous.loadedFrom;
+    if (previous.run === run && loadedFrom && !previous.note && !readSession(previous.sessionId)?.lastCallAt && existsSync(sessionNote(loadedFrom))) {
+      const { loadedFrom: _, consumed: __, ...rest } = previous;
+      previous = { ...rest, sessionId: loadedFrom, note: sessionNote(loadedFrom), via: "retry" };
+    }
+  }
   const outcome = clearOutcome(previous, {
     noteExists: Boolean(previous?.note) && existsSync(previous?.note ?? ""),
     skipped: previous && !previous.note ? skippedWhy(previous.sessionId) : null,
   });
+  const how = startup ? { source: "startup", run } : {};
   const systemMessage = clearMessage(outcome);
   const now = new Date().toISOString();
   const root = previous?.root ?? input.session_id;
@@ -314,11 +337,11 @@ export function sessionStart(input: HookInput): void {
   const sessionId = input.session_id;
   const takeOver = (loaded?: { from: string; summary: string }) => writePane(key, {
     sessionId, root, note: "", summary: loaded?.summary ?? "", at: now, reason: "clear",
-    ...(loaded ? { loadedFrom: loaded.from } : {}),
+    ...(loaded ? { loadedFrom: loaded.from } : {}), ...(loaded && run ? { run } : {}),
   });
   if (!outcome.load) {
     if (previous) takeOver();
-    log("no load", { session: input.session_id, from: outcome.from ?? "", why: outcome.reason });
+    log("no load", { session: input.session_id, from: outcome.from ?? "", why: outcome.reason, ...how });
     process.stdout.write(JSON.stringify({ systemMessage }));
     return;
   }
@@ -338,7 +361,7 @@ export function sessionStart(input: HookInput): void {
   const fitted = fitRecap(LOAD_PREAMBLE, note, loadedNote(input.session_id));
   log("load", {
     session: input.session_id, from: outcome.from, via: previous?.via ?? "record", reason: previous?.reason ?? "manual",
-    chars: note.length, sent: fitted.sent, full: fitted.full, split: fitted.split,
+    chars: note.length, sent: fitted.sent, full: fitted.full, split: fitted.split, ...how,
   });
   process.stdout.write(JSON.stringify({ systemMessage, hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: fitted.context } }));
 }
@@ -356,14 +379,16 @@ export function prompt(input: HookInput): void {
   const block = process.env.RECAP_BLOCK_COLD === "1";
   const text = input.prompt ?? "";
   const fromUser = typedByUser(input.source, text, process.env);
-  // In a T3 thread the hook never blocks and never names /clear (see coldPrompt's t3), so neither
-  // the record nor the transcript is read there.
+  // In a T3 thread the hook never blocks (see coldPrompt's t3), so the transcript is not read there.
+  // Its notice names /clear when the thread record would load: a /clear typed in T3's composer
+  // reaches the loader as a fresh-context startup, which needs the t3-code entrypoint and the thread id.
   const t3 = inT3(process.env);
+  const t3Loads = process.env.CLAUDE_CODE_ENTRYPOINT === "t3-code" && Boolean(process.env.T3CODE_THREAD_ID);
   // The transcript is read only when the prompt could be blocked.
   const blockable = block && !t3 && fromUser && state.context >= IDLE_MIN && idleMinutes > state.ttlMinutes;
   // A clear loads the recap only through this record (or a derived-from entry naming this same session).
   // The notice names /clear only when it would load the recap, so the record is read for it too.
-  const key = state.context >= IDLE_MIN && !t3 ? paneKey() : "";
+  const key = state.context >= IDLE_MIN && (!t3 || t3Loads) ? paneKey() : "";
   const paneReady = key ? recordReady(readPane(key), input.session_id) : false;
   const current = blockable && paneReady && recapCurrent(sessionNote(state.sessionId), state.transcript, state.updatedAt);
   const d = coldPrompt({

@@ -1,10 +1,12 @@
 import "../setup.ts"; // first: isolates the test from live data and real CLIs, from any directory
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
+import { heldByLaterSession } from "../../src/previous.ts";
+import type { PaneState } from "../../src/state.ts";
 
 // #12: the cases where Claude Code starts a session in a T3 thread (or elsewhere) and loading the
 // thread's recap would be a double load: the new session already holds the earlier context, the
@@ -119,9 +121,12 @@ describe("startup in a T3 thread that must not load", () => {
  * the loader needs): the thread's runs and the message each run was sent for. The run that opened
  * the new session is the last one, status "starting".
  */
-function t3State(home: string, runs: { ordinal: number; status: string; fresh?: boolean; scheduledTaskId?: string }[]): void {
-  mkdirSync(join(home, ".t3", "userdata"), { recursive: true });
-  const db = new Database(join(home, ".t3", "userdata", "statev2.sqlite"));
+type Run = { ordinal: number; status: string; fresh?: boolean; scheduledTaskId?: string };
+function t3State(home: string, runs: Run[], base = join(home, ".t3")): void {
+  mkdirSync(join(base, "userdata"), { recursive: true });
+  const file = join(base, "userdata", "statev2.sqlite");
+  rmSync(file, { force: true });
+  const db = new Database(file);
   db.run("CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL, provider TEXT NOT NULL, provider_thread_id TEXT, status TEXT NOT NULL, requested_at TEXT NOT NULL, completed_at TEXT, payload_json TEXT NOT NULL, provider_instance_id TEXT)");
   db.run("CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, node_id TEXT, role TEXT NOT NULL, streaming INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL, search_text TEXT)");
   const at = new Date().toISOString();
@@ -191,4 +196,140 @@ describe("the first prompt of a new T3 session never loads", () => {
       expect(recordOf(dir)).toEqual(before);
     });
   }
+});
+
+// ---- The load: a fresh-context run in a T3 thread (composer /clear, Start fresh, freshContext send) ----
+
+const THIRD = "cccc3333-0000-4000-8000-000000000003";
+type Line = Record<string, unknown> & { event: string };
+const ledger = (dir: string): Line[] =>
+  existsSync(join(dir, "ledger.jsonl")) ? readFileSync(join(dir, "ledger.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Line) : [];
+const last = (dir: string, event: string) => ledger(dir).filter((l) => l.event === event).at(-1);
+const startup = (dir: string, session: string, env: Record<string, string> = T3) => hook(dir, "session-start", { session_id: session, source: "startup" }, env);
+const FRESH: Run[] = [{ ordinal: 1, status: "completed" }, { ordinal: 2, status: "running", fresh: true }];
+
+describe("startup in a T3 thread from a fresh-context run loads the recap once", () => {
+  test("loads the recap, takes over the record with the run id, and logs the load", () => {
+    const dir = readyThread();
+    t3State(dir, FRESH);
+    const out = startup(dir, NEW);
+    expect(out.hookSpecificOutput?.additionalContext).toContain("# Recap\nfix the status line");
+    expect(out.systemMessage).toMatch(/^Loaded recap from /);
+    expect(existsSync(join(dir, "loaded", `${NEW}.md`))).toBe(true);
+    expect(recordOf(dir)).toMatchObject({ sessionId: NEW, note: "", loadedFrom: OLD, run: "run:2" });
+    expect(last(dir, "load")).toMatchObject({ session: NEW, from: OLD, source: "startup", run: "run:2", split: false });
+    // A trigger the old session armed before the fresh start now stands down: a later session holds the record.
+    expect(heldByLaterSession(recordOf(dir) as unknown as PaneState, OLD, OLD)).toBe(true);
+  });
+
+  test("a run still starting loads too", () => {
+    const dir = readyThread();
+    t3State(dir, [{ ordinal: 1, status: "completed" }, { ordinal: 2, status: "starting", fresh: true }]);
+    expect(startup(dir, NEW).hookSpecificOutput?.additionalContext).toContain("# Recap");
+  });
+
+  test("a second fresh start with no turn between loads nothing and says why", () => {
+    const dir = readyThread();
+    t3State(dir, FRESH);
+    startup(dir, NEW);
+    t3State(dir, [...FRESH.slice(0, 1), { ordinal: 2, status: "completed", fresh: true }, { ordinal: 3, status: "running", fresh: true }]);
+    const out = startup(dir, THIRD);
+    expectNoLoad(dir, out, THIRD);
+    expect(out.systemMessage).toBe(`No recap loaded: already loaded once. This session starts empty. Resume the old one with claude --resume ${NEW}.`);
+    expect(last(dir, "no load")).toMatchObject({ session: THIRD, why: "already loaded once", source: "startup", run: "run:3" });
+    expect(ledger(dir).filter((l) => l.event === "load")).toHaveLength(1);
+  });
+
+  test("a start-up retry of the same run loads again when the first attempt never reached a Stop", () => {
+    const dir = readyThread();
+    t3State(dir, FRESH);
+    startup(dir, NEW);
+    const out = startup(dir, THIRD);
+    expect(out.hookSpecificOutput?.additionalContext).toContain("# Recap\nfix the status line");
+    expect(recordOf(dir)).toMatchObject({ sessionId: THIRD, loadedFrom: OLD, run: "run:2" });
+    expect(last(dir, "load")).toMatchObject({ session: THIRD, from: OLD, via: "retry", run: "run:2" });
+  });
+
+  test("the same run after the first session's Stop does not load again", () => {
+    const dir = readyThread();
+    t3State(dir, FRESH);
+    startup(dir, NEW);
+    const state = JSON.parse(readFileSync(join(dir, "sessions", `${NEW}.json`), "utf8"));
+    writeFileSync(join(dir, "sessions", `${NEW}.json`), JSON.stringify({ ...state, lastCallAt: new Date().toISOString(), seq: 1 }));
+    expectNoLoad(dir, startup(dir, THIRD), THIRD);
+    expect(last(dir, "no load")).toMatchObject({ session: THIRD, why: "already loaded once" });
+  });
+
+  test("a recap over the budget goes through the same split as a clear", () => {
+    const dir = readyThread();
+    const big = `# Recap of the previous context\n\nWorking directory: /repo.\n\n## Your last 10 messages to the user, oldest first\n\n${
+      Array.from({ length: 10 }, (_, i) => `[2026-12-16 10:${String(10 + i).padStart(2, "0")}Z] reply ${i}: ${"x".repeat(2500)}`).join("\n\n---\n\n")}\n`;
+    writeFileSync(join(dir, "sessions", `${OLD}.md`), big);
+    t3State(dir, FRESH);
+    const ctx = startup(dir, NEW).hookSpecificOutput?.additionalContext ?? "";
+    expect(ctx.length).toBeLessThanOrEqual(9500);
+    expect(ctx).toContain("reply 9: ");
+    expect(ctx).toContain(`Older detail is in \`${join(dir, "loaded", `${NEW}.md`)}\``);
+    expect(last(dir, "load")).toMatchObject({ split: true, source: "startup" });
+  });
+
+  test("T3CODE_HOME, when set, is where the state DB is read", () => {
+    const dir = readyThread();
+    const base = join(dir, "t3home");
+    t3State(dir, FRESH, base);
+    expect(startup(dir, NEW, { ...T3, T3CODE_HOME: base }).hookSpecificOutput?.additionalContext).toContain("# Recap");
+    const other = readyThread();
+    t3State(other, FRESH); // in ~/.t3, but T3CODE_HOME points elsewhere
+    expectNoLoad(other, startup(other, NEW, { ...T3, T3CODE_HOME: join(other, "missing") }));
+    expect(last(other, "no load")).toMatchObject({ why: "t3 state unreadable" });
+  });
+
+  test("the state DB is opened read-only: its file and folder are unchanged", () => {
+    const dir = readyThread();
+    t3State(dir, FRESH);
+    const folder = join(dir, ".t3", "userdata");
+    const before = { files: readdirSync(folder).sort(), bytes: readFileSync(join(folder, "statev2.sqlite")), mtime: statSync(join(folder, "statev2.sqlite")).mtimeMs };
+    startup(dir, NEW);
+    expect(readdirSync(folder).sort()).toEqual(before.files);
+    expect(readFileSync(join(folder, "statev2.sqlite")).equals(before.bytes)).toBe(true);
+    expect(statSync(join(folder, "statev2.sqlite")).mtimeMs).toBe(before.mtime);
+  });
+});
+
+describe("startup in a T3 thread fails closed, with the reason in the ledger", () => {
+  const cases: [string, (dir: string) => void, string][] = [
+    ["no state DB", () => {}, "t3 state unreadable"],
+    ["a changed schema", (dir) => {
+      mkdirSync(join(dir, ".t3", "userdata"), { recursive: true });
+      const db = new Database(join(dir, ".t3", "userdata", "statev2.sqlite"));
+      db.run("CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, state TEXT)");
+      db.close();
+    }, "t3 state unreadable"],
+    ["no starting or running run", (dir) => t3State(dir, [{ ordinal: 1, status: "completed", fresh: true }]), "no run in progress"],
+    ["a run that is not a fresh start", (dir) => t3State(dir, [{ ordinal: 1, status: "completed" }, { ordinal: 2, status: "running" }]), "not a fresh start"],
+    ["a scheduled task's fresh run", (dir) => t3State(dir, [{ ordinal: 1, status: "completed" }, { ordinal: 2, status: "running", fresh: true, scheduledTaskId: "task-1" }]), "scheduled task"],
+  ];
+  for (const [name, prepare, why] of cases) {
+    test(name, () => {
+      const dir = readyThread();
+      prepare(dir);
+      const before = recordOf(dir);
+      expectNoLoad(dir, startup(dir, NEW));
+      expect(recordOf(dir)).toEqual(before);
+      expect(last(dir, "no load")).toMatchObject({ session: NEW, why, source: "startup" });
+    });
+  }
+
+  test("the T3 entrypoint is required, not only the thread id", () => {
+    const dir = readyThread();
+    t3State(dir, FRESH);
+    expectNoLoad(dir, startup(dir, NEW, { T3CODE_THREAD_ID: THREAD, CLAUDE_CODE_ENTRYPOINT: "cli" }));
+  });
+
+  test("a brand-new thread (no record) loads nothing and logs nothing", () => {
+    const dir = mkdtempSync(join(tmpdir(), "recap-startup-"));
+    t3State(dir, [{ ordinal: 1, status: "running" }]);
+    expect(startup(dir, NEW)).toEqual({});
+    expect(ledger(dir)).toEqual([]);
+  });
 });

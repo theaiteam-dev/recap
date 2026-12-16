@@ -368,7 +368,7 @@ test("derived-from wins over a thread record that names another session", async 
   expect(readPane(threadKey(THREAD))).toMatchObject({ sessionId: fresh, loadedFrom: old.sessionId });
 });
 
-test("derived-from names a session that already started from a recap and ended no turn: already loaded once", async () => {
+test("derived-from names a session that already started from a recap and ended no turn: the recap loads again by retry", async () => {
   const old = t3Session();
   const middle = `mid-${old.sessionId}`;
   // The first clear loaded old's recap into middle; middle ends no turn, so it has no recap of its own.
@@ -376,9 +376,10 @@ test("derived-from names a session that already started from a recap and ended n
   expect(readPane(threadKey(THREAD))).toMatchObject({ sessionId: middle, loadedFrom: old.sessionId });
   const fresh = `new-${middle}`;
   const path = transcript([derived([{ type: "claude_code_session", id: middle, via: "clear" }])]);
-  const out = JSON.parse(await captureStdout(() => sessionStart({ source: "clear", session_id: fresh, transcript_path: path }))) as Record<string, unknown>;
-  expect(out.systemMessage).toBe(`No recap loaded: already loaded once. This session starts empty. Resume the old one with claude --resume ${middle}.`);
-  expect(out.hookSpecificOutput).toBeUndefined();
+  const out = JSON.parse(await captureStdout(() => sessionStart({ source: "clear", session_id: fresh, transcript_path: path }))) as { systemMessage?: string; hookSpecificOutput?: { additionalContext?: string } };
+  expect(out.systemMessage).toStartWith("Loaded recap from ");
+  expect(out.hookSpecificOutput?.additionalContext).toContain(readFileSync(loadedNote(middle), "utf8").trim());
+  expect(readPane(threadKey(THREAD))).toMatchObject({ sessionId: fresh, loadedFrom: old.sessionId });
 });
 
 test("with no derived-from entry, or one from another via, the loader falls back to the thread record", async () => {

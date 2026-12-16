@@ -48,7 +48,7 @@ The last line names the full recap, `loaded/<new session>.md` under the data dir
 | Hook | What it does |
 |---|---|
 | `Stop` | Rewrites the recap for the session (about 40 ms on a 3.9 MB transcript). Schedules a size or idle trigger. |
-| `SessionStart` (matcher `clear`) | Loads the recap saved for this pane or T3 thread into the new session, once, and shows `Loaded recap from 14:02: <summary>` (with the date, `Dec 12 17:00`, when the recap is from another day; a recap of any age loads). When it loads none it says why (none written, already loaded once, session was skipped, or no link to the old session) and gives `claude --resume <old session id>` where it knows the id. Outside a herdr pane or T3 thread it loads nothing and says nothing. T3 does not show this message (see Known limits). |
+| `SessionStart` (matcher `clear\|startup`) | On `clear`, and on `startup` in a T3 thread when T3 started a fresh context (see below), loads the recap saved for this pane or T3 thread into the new session, once, and shows `Loaded recap from 14:02: <summary>` (with the date, `Dec 12 17:00`, when the recap is from another day; a recap of any age loads). When it loads none it says why (none written, already loaded once, session was skipped, or no link to the old session) and gives `claude --resume <old session id>` where it knows the id. Outside a herdr pane or T3 thread it loads nothing and says nothing. T3 does not show this message (see Known limits). |
 | `UserPromptSubmit` | Tells you when a prompt will re-cache a large context whose cache has gone cold, and that `/clear` resumes from the recap when `/clear` in this herdr pane would load it. With `RECAP_BLOCK_COLD=1`, blocks a typed prompt to an expired cache instead, when `/clear` would load a current recap (see below). In a T3 thread it only gives the notice, without the `/clear` advice (see below). |
 
 Triggers. The Stop hook schedules one per turn, as a detached process that sleeps until it is due. A new turn in the same session kills the previous turn's trigger if it is still sleeping (the ledger logs it as `user returned` with `cancelled: true`), and a trigger that wakes after a newer turn stands down.
@@ -93,7 +93,17 @@ Otherwise the prompt gets the notice, which shows from 5 minutes before the cach
 
 Only prompts a person typed are blocked. Claude Code marks each prompt with a source; turns it sends itself (background task reports, `/loop` and scheduled wakeups, messages from other sessions) only get the notice, so they are never lost. T3 Code runs Claude through the Agent SDK, so a prompt typed in a T3 thread arrives with source `sdk`; in a T3 session (`T3CODE_THREAD_ID` set, or `CLAUDE_CODE_ENTRYPOINT=t3-code`, the same test that picks the thread as the key) such a prompt counts as typed unless it starts with T3's tools line (a message from another agent or script).
 
-In a T3 thread the hook never blocks, and its notice does not say that `/clear` resumes from the recap. `/clear` typed in T3's composer reaches Claude as a new session with source `startup`, which the loader does not handle yet ([#12](https://github.com/theaiteam-dev/recap/issues/12)), so it would start the session without the recap. Only the CLI clear the T3 trigger sends loads it.
+In a T3 thread the hook never blocks (blocking there is a separate decision). Its notice says that `/clear` resumes from the recap when the thread record would load it, as in a herdr pane.
+
+T3's own resets (`/clear` typed in the composer, Start fresh, a `freshContext` send) reach Claude as a new session with source `startup`, not `clear` ([#12](https://github.com/theaiteam-dev/recap/issues/12)). T3 also starts sessions with `startup` that already hold the thread's earlier context in their first prompt (the first switch to Claude after another provider, a rewind to the thread's start, recovery of a lost conversation), and for a scheduled task's side run. Loading there would put the same work into the session twice. So on `startup` the loader acts only when:
+
+- `CLAUDE_CODE_ENTRYPOINT` is `t3-code` and `T3CODE_THREAD_ID` is set, and the session is not a subagent;
+- the thread record names an earlier session;
+- T3's state database (`$T3CODE_HOME/userdata/statev2.sqlite`, default `~/.t3/userdata/statev2.sqlite`, opened read-only) shows the thread's run in progress (status `starting` or `running`) with `freshContext: true`, and its message was not sent by a scheduled task.
+
+Anything else, including a missing database or a schema it does not recognize, loads nothing, and the ledger gets `no load` with `source: "startup"` and the reason: `t3 state unreadable`, `no run in progress`, `not a fresh start` or `scheduled task`. A fresh start then loads the way a clear does, through the thread record, with the same size limit (see Long recaps). The `load` and `no load` lines keep the T3 run id (`run`).
+
+A second `/clear` or fresh start can come before the session the first one started ever reached a Stop (no turn ended, or its first turn was interrupted). That session is gone, and the new one starts empty, so the loader loads the same recap again, from that session's copy in `loaded/`, and logs `via: "retry"`. This applies to `clear` and to a fresh `startup` alike. "Already loaded once" is left for a record that names a session with no recap of its own after it reached a Stop (in practice only records written before v1 marked `consumed`), or when the loaded copy and the original recap are both gone. The table of every T3 event that starts a session, and which ones load, is in [#12](https://github.com/theaiteam-dev/recap/issues/12).
 
 ## Install
 
@@ -109,7 +119,7 @@ Add the hooks to `~/.claude/settings.json`:
 {
   "hooks": {
     "Stop": [{ "hooks": [{ "type": "command", "command": "f=~/recap/bin/recap.ts; [ -f \"$f\" ] && bun \"$f\" stop || true" }] }],
-    "SessionStart": [{ "matcher": "clear", "hooks": [{ "type": "command", "command": "f=~/recap/bin/recap.ts; [ -f \"$f\" ] && bun \"$f\" session-start || true" }] }],
+    "SessionStart": [{ "matcher": "clear|startup", "hooks": [{ "type": "command", "command": "f=~/recap/bin/recap.ts; [ -f \"$f\" ] && bun \"$f\" session-start || true" }] }],
     "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "f=~/recap/bin/recap.ts; [ -f \"$f\" ] && bun \"$f\" prompt || true" }] }]
   }
 }
@@ -170,7 +180,8 @@ bun bin/recap.ts note <transcript.jsonl>   # print the recap for any transcript
 ## Known limits
 
 - Only herdr panes and T3 threads are cleared. Elsewhere the recap is written but nothing is scheduled.
-- In T3, a reset made in T3 itself (`/clear` typed in the web composer, Start fresh) reaches Claude as a new session with source `startup`, so the recap is not loaded ([#12](https://github.com/theaiteam-dev/recap/issues/12)). Only the CLI clear that Recap sends gives source `clear`. Until then the cold-prompt hook never blocks in a T3 thread and does not point at `/clear`.
+- A T3 reset (`/clear` in the composer, Start fresh, `freshContext`) is recognized by reading T3's internal state database (T3 0.1.16 schema). If a T3 update changes that schema, the loader loads nothing on these resets and logs `t3 state unreadable`; the CLI clear still loads. Asking T3 to pass the reset reason to Claude would remove this dependency.
+- The cold-prompt hook never blocks in a T3 thread.
 - The T3 trigger does not check for unsent text in T3's composer before it sends `/clear`.
 - T3 does not show the loader's SessionStart `systemMessage` after a CLI clear, and drops a Stop hook's `systemMessage` on purpose, so a T3 thread gets no "recap ready" or "recap loaded" notice yet.
 - T3's own idle compaction can act on the same thread; set it to "never" when Recap clears T3 threads.
@@ -179,7 +190,7 @@ bun bin/recap.ts note <transcript.jsonl>   # print the recap for any transcript
 - A headless `claude -p` run inside a pane reports its own session id to herdr, which blocks the clear until the pane reports again.
 - A session that ever started a teammate is never cleared automatically.
 - T3 threads that are subagents, delegated, or created by an agent (`createdBy: "agent"`, which includes threads launched through T3's MCP tools) are never cleared automatically.
-- The T3 trigger does not check that the thread still holds the session that scheduled it. After a T3 "Start fresh" with no new turn, an armed trigger would clear the fresh session and load the old recap into it. The run-count and transcript checks cover every case that includes a turn. `t3 thread show --json` (T3 0.1.16) reports no field that names the thread's current Claude session, so there is nothing to compare yet.
+- The T3 trigger does not check that the thread still holds the session that scheduled it. A T3 fresh start that takes over the thread record makes an armed trigger stand down (`user returned`, with `holder`). A `startup` the loader does not act on (for example a rewind to the thread's start) leaves the record alone, so a trigger armed before it could still clear the new session. The run-count and transcript checks cover every case that includes a turn. `t3 thread show --json` (T3 0.1.16) reports no field that names the thread's current Claude session.
 - A prompt that arrives between the T3 trigger's status check and its `/clear` makes T3 queue the clear after that turn.
 - Thread ids are turned into file names by replacing characters outside `A-Za-z0-9_.-`, so two ids that differ only in those characters share a record. Real ids are about 75 characters and do not collide in practice.
 

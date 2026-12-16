@@ -61,10 +61,11 @@ test("the notice names /clear only when /clear would load the recap", () => {
   }
 });
 
-test("in a T3 thread the hook never blocks and the notice does not name /clear: T3's own /clear loads no recap yet (#12)", () => {
+test("in a T3 thread the hook never blocks; the notice names /clear only when the thread record would load (#12)", () => {
   for (const block of [true, false]) {
-    expect(coldPrompt({ ...cold, block, t3: true })).toEqual({ action: "notice", message: NOTICE_NO_CLEAR });
-    expect(coldPrompt({ ...cold, block, t3: true, prompt: `${MARKER} x` })).toEqual({ action: "notice", message: NOTICE_NO_CLEAR });
+    expect(coldPrompt({ ...cold, block, t3: true })).toEqual({ action: "notice", message: NOTICE });
+    expect(coldPrompt({ ...cold, block, t3: true, prompt: `${MARKER} x` })).toEqual({ action: "notice", message: NOTICE });
+    expect(coldPrompt({ ...cold, block, t3: true, paneReady: false })).toEqual({ action: "notice", message: NOTICE_NO_CLEAR });
   }
 });
 

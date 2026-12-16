@@ -63,9 +63,9 @@ export interface ColdPromptInput {
   fromUser: boolean;
   prompt: string;
   /**
-   * The session runs in a T3 Code thread. /clear typed in T3's composer starts a session with
-   * source "startup", which loads no recap yet (#12), so the hook never blocks there and the
-   * notice does not name /clear.
+   * The session runs in a T3 Code thread. The hook never blocks there: blocking cold prompts in
+   * T3 is a separate decision. The notice names /clear when paneReady, since /clear typed in T3's
+   * composer loads the thread's recap (#12).
    */
   t3?: boolean;
 }
@@ -90,7 +90,7 @@ export function coldPrompt(i: ColdPromptInput): ColdPrompt {
     action: "notice",
     message: `recap: the cache is cold (${idle}) and this session holds ${size}. This prompt re-caches all of it.${clear ? " /clear resumes from the recap instead." : ""}`,
   });
-  if (i.t3) return notice(false);
+  if (i.t3) return notice(i.paneReady);
   if (i.block && i.fromUser && text.trimStart().startsWith(MARKER)) {
     return { action: "marker", context: `The prompt starts with "${MARKER}". That is a marker for the recap hook, telling it to send the prompt to a cold cache. Ignore the marker.` };
   }

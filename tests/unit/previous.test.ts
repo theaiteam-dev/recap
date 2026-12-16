@@ -129,7 +129,7 @@ describe("recap session-start (the hook, run as a command)", () => {
     expect(out.hookSpecificOutput?.additionalContext).toContain("# Recap\nfix the status line");
     expect(JSON.parse(readFileSync(paneFile(dir), "utf8"))).toMatchObject({ sessionId: second, note: "", loadedFrom: OLD });
     const loads = readFileSync(join(dir, "ledger.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.event === "load");
-    expect(loads.map((l) => [l.session, l.from, l.via])).toEqual([[NEW, OLD, "record"], [second, OLD, "retry"]]);
+    expect(loads.map((l) => [l.session, l.from, l.via, l.reason])).toEqual([[NEW, OLD, "record", "manual"], [second, OLD, "retry", "manual"]]);
   });
 
   test("a clear after the loaded session reached a Stop loads that session's newer recap, as before", () => {

@@ -12,7 +12,7 @@ import { buildNote, repoState, summaryLine } from "./note.ts";
 import { clearedFrom, clearMessage, clearOutcome, findPrevious, heldByLaterSession, recordReady, skippedWhy } from "./previous.ts";
 import { fitRecap } from "./split.ts";
 import {
-  arm, inT3, loadedNote, log, paneKey, readPane, readSession, sessionNote, thisPane, thisThread, threadKey, write, writeLoaded, writePane, writeSession,
+  arm, inT3, loadedNote, log, paneKey, readLoaded, readPane, readSession, sessionNote, thisPane, thisThread, threadKey, write, writeLoaded, writePane, writeSession,
   type SessionState,
 } from "./state.ts";
 import { freshRun, t3StatePath } from "./t3state.ts";
@@ -327,7 +327,8 @@ export function sessionStart(input: HookInput): void {
   const copy = previous && loadedFrom ? [loadedNote(previous.sessionId), sessionNote(loadedFrom)].find((p) => existsSync(p)) : undefined;
   if (previous && loadedFrom && copy && !previous.note && !readSession(previous.sessionId)?.lastCallAt) {
     const { loadedFrom: _, consumed: __, ...rest } = previous;
-    previous = { ...rest, sessionId: loadedFrom, note: copy, via: "retry" };
+    // The record's reason is the takeover's ("clear"); the original clear's reason is in loaded/.
+    previous = { ...rest, sessionId: loadedFrom, note: copy, via: "retry", reason: readLoaded(previous.sessionId)?.reason ?? "manual" };
   }
   const outcome = clearOutcome(previous, {
     noteExists: Boolean(previous?.note) && existsSync(previous?.note ?? ""),

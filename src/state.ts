@@ -1,14 +1,14 @@
-// Files the handoff keeps under ~/.cache/skim-handoff (override with SKIM_HANDOFF_DIR):
+// Files recap keeps in its data directory (see dataDir in env.ts: RECAP_DIR, else ~/.cache/recap):
 //   sessions/<session>.md|.json   the current note and state of a live session, rewritten every turn
 //   panes/<pane>.json             which session and note a herdr pane holds, read when the pane is cleared
-//   loaded/<session>.md|.json     the note a cleared session started from, read by the handoff-note mod
+//   loaded/<session>.md|.json     the note a cleared session started from, read by the recap-note mod
 //   ledger.jsonl                  one line per decision
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { DIR, setting } from "./env.ts";
 
-export const DIR = process.env.SKIM_HANDOFF_DIR ?? join(homedir(), ".cache", "skim-handoff");
+export { DIR };
 
 export interface SessionState {
   sessionId: string;
@@ -65,8 +65,10 @@ export function log(event: string, fields: Record<string, unknown>): void {
   } catch { /* the ledger never fails a hook */ }
 }
 
-/** Split arm by the root session id: "clear" or "control". Everything is "clear" unless SKIM_HANDOFF_SPLIT=1. */
+/** Split arm by the root session id: "clear" or "control". Everything is "clear" unless RECAP_SPLIT=1. */
 export function arm(root: string, env: NodeJS.ProcessEnv = process.env): "clear" | "control" {
-  if (env.SKIM_HANDOFF_SPLIT !== "1") return "clear";
+  if (setting("SPLIT", env) !== "1") return "clear";
+  // The hash input keeps its old "handoff:" prefix on purpose: changing it would move
+  // live chains of sessions from one arm to the other.
   return createHash("sha256").update(`handoff:${root}`).digest()[0]! % 2 === 0 ? "clear" : "control";
 }

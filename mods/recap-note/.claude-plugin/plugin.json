@@ -1,0 +1,1 @@
+{ "name": "recap-note", "version": "0.2.0", "description": "Shows the recap of a cleared session: a status entry under the prompt and a /note pane. Reads the files the recap hooks write.", "license": "MIT" }

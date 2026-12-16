@@ -6,7 +6,7 @@
   "license": "MIT",
   "type": "module",
   "bin": {
-    "cp-handoff": "bin/cp-handoff.ts"
+    "recap": "bin/recap.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

@@ -1,14 +1,14 @@
 #!/usr/bin/env bun
-// Context handoff. Hooks read their JSON input on stdin and never fail the session.
-//   cp-handoff stop            Stop hook
-//   cp-handoff session-start   SessionStart hook (acts on source "clear")
-//   cp-handoff prompt          UserPromptSubmit hook
-//   cp-handoff fire <session> <seq> <size|idle>   scheduled by the Stop hook
-//   cp-handoff note <transcript.jsonl>            print the note for a transcript
-import { buildNote, repoState } from "../src/handoff/note.ts";
-import { fire, prompt, sessionStart, stop } from "../src/handoff/run.ts";
-import { log } from "../src/handoff/state.ts";
-import { parseTranscript } from "../src/handoff/transcript.ts";
+// Recap. Hooks read their JSON input on stdin and never fail the session.
+//   recap stop            Stop hook
+//   recap session-start   SessionStart hook (acts on source "clear")
+//   recap prompt          UserPromptSubmit hook
+//   recap fire <session> <seq> <size|idle>   scheduled by the Stop hook
+//   recap note <transcript.jsonl>            print the recap for a transcript
+import { buildNote, repoState } from "../src/note.ts";
+import { fire, prompt, sessionStart, stop } from "../src/run.ts";
+import { log } from "../src/state.ts";
+import { parseTranscript } from "../src/transcript.ts";
 
 const [command, ...args] = process.argv.slice(2);
 
@@ -26,7 +26,7 @@ try {
     const cwd = s.cwd || process.cwd();
     process.stdout.write(buildNote({ session: s, transcriptPath: args[0] ?? "", cwd, repo: repoState(cwd), now: new Date().toISOString() }));
   } else {
-    console.error("usage: cp-handoff stop|session-start|prompt|fire <session> <seq> <reason>|note <transcript>");
+    console.error("usage: recap stop|session-start|prompt|fire <session> <seq> <reason>|note <transcript>");
     process.exit(2);
   }
 } catch (error) {

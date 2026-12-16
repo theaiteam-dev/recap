@@ -37,8 +37,8 @@ In a replay of 39 sessions cut at 200k tokens, a blind judge scored continuation
 | Hook | What it does |
 |---|---|
 | `Stop` | Rewrites the recap for the session (about 40 ms on a 3.9 MB transcript). Schedules a size or idle trigger. |
-| `SessionStart` (matcher `clear`) | Loads the recap saved for this pane or T3 thread into the new session, once, and shows `Loaded recap from 14:02: <summary>` (with the date, `Dec 14 10:00`, when the recap is from another day). When it loads none it says why (none written, already loaded once, session was skipped, no link to the old session, or the recap is more than 24 hours old) and gives `claude --resume <old session id>` where it knows the id. Outside a herdr pane or T3 thread it loads nothing and says nothing. T3 does not show this message (see Known limits). |
-| `UserPromptSubmit` | Tells you when a prompt will re-cache a large context whose cache has gone cold. With `RECAP_BLOCK_COLD=1`, blocks a typed prompt to an expired cache instead, when `/clear` would load a current recap (see below). |
+| `SessionStart` (matcher `clear`) | Loads the recap saved for this pane or T3 thread into the new session, once, and shows `Loaded recap from 14:02: <summary>` (with the date, `Dec 12 17:00`, when the recap is from another day; a recap of any age loads). When it loads none it says why (none written, already loaded once, session was skipped, or no link to the old session) and gives `claude --resume <old session id>` where it knows the id. Outside a herdr pane or T3 thread it loads nothing and says nothing. T3 does not show this message (see Known limits). |
+| `UserPromptSubmit` | Tells you when a prompt will re-cache a large context whose cache has gone cold, and that `/clear` resumes from the recap when `/clear` in this pane or T3 thread would load it. With `RECAP_BLOCK_COLD=1`, blocks a typed prompt to an expired cache instead, when `/clear` would load a current recap (see below). |
 
 Triggers. The Stop hook schedules one per turn, as a detached process that sleeps until it is due. A new turn in the same session kills the previous turn's trigger if it is still sleeping (the ledger logs it as `user returned` with `cancelled: true`), and a trigger that wakes after a newer turn stands down.
 
@@ -72,7 +72,7 @@ Blocking prompts to a cold cache (off by default, `RECAP_BLOCK_COLD=1` turns it 
 - the cache has expired (idle longer than the cache lifetime);
 - the context is at least `RECAP_IDLE_MIN`;
 - the recap is current (the Stop hook wrote it and no message reached the transcript since; local commands such as `/context` do not count);
-- `/clear` in this pane or T3 thread would load it (the pane or thread record names this session and its recap, and the recap is less than 24 hours old).
+- `/clear` in this pane or T3 thread would load it (the pane or thread record names this session and its recap).
 
 Otherwise the prompt gets the notice, which shows from 5 minutes before the cache lifetime ends. The block message says how long the session was idle and how large it is, that `/clear` starts a new session from the recap, and repeats your prompt so you can send it again. A prompt that starts with `++` goes through anyway. The hook cannot rewrite a prompt, so the `++` reaches the model with it; the hook tells the model to ignore it. The marker is not `!!` because `!` at the start of the input box switches Claude Code to shell mode. A leading T3 Code line (`[T3 Code: this message came through T3 Code's tools, ...]`) is ignored for the marker and left out of the repeated prompt.
 
@@ -100,7 +100,7 @@ Add the hooks to `~/.claude/settings.json`:
 
 Automatic clearing is off by default; the triggers notify instead. Turn it on with `RECAP_AUTOCLEAR=1` in the hook environment. Any other value, including `0`, leaves it off.
 
-Optional: the `mods/recap-note` mod shows one line under the prompt. Once context reaches `RECAP_IDLE_MIN` it says whether the recap is ready, refreshed each minute:
+Optional: the `mods/recap-note` mod shows one line under the prompt. Once context reaches `RECAP_IDLE_MIN` it says whether the recap is ready, refreshed each minute. It shows no line for a session outside a herdr pane and a T3 thread, where `/clear` loads no recap:
 
 - `recap current (turn ended 14:02) · 184k · cache warm, 23 min left`
 - `recap one turn behind: last turn interrupted` (an interrupted turn runs no Stop hook, so the transcript is newer than the recap)
@@ -156,6 +156,7 @@ bun bin/recap.ts note <transcript.jsonl>   # print the recap for any transcript
 - In T3, a reset made in T3 itself (`/clear` typed in the web composer, Start fresh) reaches Claude as a new session with source `startup`, so the recap is not loaded ([#12](https://github.com/theaiteam-dev/recap/issues/12)). Only the CLI clear that Recap sends gives source `clear`.
 - T3 does not show the loader's SessionStart `systemMessage` after a CLI clear, and drops a Stop hook's `systemMessage` on purpose, so a T3 thread gets no "recap ready" or "recap loaded" notice yet.
 - T3's own idle compaction can act on the same thread; set it to "never" when Recap clears T3 threads.
+- A pane record can outlive its session. Start a fresh `claude` in a pane that held an earlier session, `/clear` before any turn of the new session ends, and the loader loads the earlier session's recap. The "Loaded recap from Dec 12 17:00: ..." message names the recap's date and summary, so an old, unrelated recap is visible. A fix needs a SessionStart hook for `startup` and `resume` that writes the new session into the record.
 - A manual `/clear` loads whatever recap exists. If the last turn was interrupted, the recap is one turn behind; the mod's status line shows this before the clear.
 - A headless `claude -p` run inside a pane reports its own session id to herdr, which blocks the clear until the pane reports again.
 - A session that ever started a teammate is never cleared automatically.

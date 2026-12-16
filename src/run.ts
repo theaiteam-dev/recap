@@ -9,7 +9,7 @@ import { DIR, setting } from "./env.ts";
 import { notify, paneAgent, paneBoxEmpty, sendClear } from "./herdr.ts";
 import { idleNotice, MARGIN_MIN, minutesLeft, plan, type Timer } from "./idle.ts";
 import { buildNote, repoState, summaryLine } from "./note.ts";
-import { clearedFrom, clearMessage, clearOutcome, findPrevious, recordReady, skippedWhy } from "./previous.ts";
+import { clearedFrom, clearMessage, clearOutcome, findPrevious, heldByLaterSession, recordReady, skippedWhy } from "./previous.ts";
 import {
   arm, loadedNote, log, paneKey, readPane, readSession, sessionNote, thisPane, thisThread, threadKey, write, writeLoaded, writePane, writeSession,
   type SessionState,
@@ -142,7 +142,12 @@ export async function stop(input: HookInput): Promise<void> {
   writeSession(state);
   cancelTrigger(prev);
   const key = paneKey();
-  if (key) writePane(key, { sessionId: state.sessionId, root: state.root, note: sessionNote(state.sessionId), summary: state.summary, at: state.updatedAt, reason: "manual" });
+  const held = key ? readPane(key) : null;
+  if (key && heldByLaterSession(held, state.sessionId, state.root)) {
+    log("keep record", { session: state.sessionId, holder: held!.sessionId, why: "a clear already started a later session here" });
+  } else if (key) {
+    writePane(key, { sessionId: state.sessionId, root: state.root, note: sessionNote(state.sessionId), summary: state.summary, at: state.updatedAt, reason: "manual" });
+  }
   log("stop", { session: state.sessionId, context: state.context, pane: state.pane, ...(state.thread ? { thread: state.thread } : {}), arm: arm(state.root) });
   if (!state.pane && !state.thread) return;
   const next = plan({ context: state.context, lastCallAt: state.lastCallAt, ttlMinutes: state.ttlMinutes, now: Date.now(), size: SIZE, idleMin: IDLE_MIN });
@@ -272,13 +277,11 @@ export function sessionStart(input: HookInput): void {
   const key = paneKey();
   if (!key) return;
   const previous = findPrevious({ session_id: input.session_id, transcript_path: input.transcript_path, source: input.source }, key);
-  const nowMs = Date.now();
   const outcome = clearOutcome(previous, {
     noteExists: Boolean(previous?.note) && existsSync(previous?.note ?? ""),
     skipped: previous && !previous.note ? skippedWhy(previous.sessionId) : null,
-    now: nowMs,
   });
-  const systemMessage = clearMessage(outcome, nowMs);
+  const systemMessage = clearMessage(outcome);
   const now = new Date().toISOString();
   const root = previous?.root ?? input.session_id;
   // The pane or thread now holds the new session. With no recap yet, a clear before its first turn
@@ -320,10 +323,11 @@ export function prompt(input: HookInput): void {
   const block = setting("BLOCK_COLD") === "1";
   const text = input.prompt ?? "";
   const fromUser = typedByUser(input.source, text, process.env.CLAUDE_CODE_ENTRYPOINT);
-  // The pane record and the transcript are read only when the prompt could be blocked.
+  // The transcript is read only when the prompt could be blocked.
   const blockable = block && fromUser && state.context >= IDLE_MIN && idleMinutes > state.ttlMinutes;
-  const key = blockable ? paneKey() : "";
   // A clear loads the recap only through this record (or a derived-from entry naming this same session).
+  // The notice names /clear only when it would load the recap, so the record is read for it too.
+  const key = state.context >= IDLE_MIN ? paneKey() : "";
   const paneReady = key ? recordReady(readPane(key), input.session_id) : false;
   const current = blockable && paneReady && recapCurrent(sessionNote(state.sessionId), state.transcript, state.updatedAt);
   const d = coldPrompt({

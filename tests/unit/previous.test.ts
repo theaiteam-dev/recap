@@ -12,10 +12,10 @@ const NEW = "bbbb2222-0000-4000-8000-000000000002";
 const AT = new Date(2026, 11, 16, 14, 2).toISOString();
 const record = (extra: Partial<Previous> = {}): Previous =>
   ({ sessionId: OLD, root: OLD, note: "/data/sessions/a.md", summary: "fix the status line", at: AT, reason: "manual", ...extra });
-// "Now" for the pure tests: an hour after the recap was written.
+// "Now" for clearMessage in the pure tests: an hour after the recap was written.
 const NOW = Date.parse(AT) + 3_600_000;
-const NO = { noteExists: false, skipped: null, now: NOW };
-const YES = { noteExists: true, skipped: null, now: NOW };
+const NO = { noteExists: false, skipped: null };
+const YES = { noteExists: true, skipped: null };
 
 describe("clearOutcome and clearMessage", () => {
   test("loaded: names the time the recap was written and its summary", () => {
@@ -39,7 +39,7 @@ describe("clearOutcome and clearMessage", () => {
   });
 
   test("session was skipped: says why", () => {
-    expect(clearMessage(clearOutcome(record({ note: "" }), { noteExists: false, skipped: "not an interactive session", now: NOW }))).toBe(
+    expect(clearMessage(clearOutcome(record({ note: "" }), { noteExists: false, skipped: "not an interactive session" }))).toBe(
       `No recap loaded: session was skipped (not an interactive session). This session starts empty. Resume the old one with claude --resume ${OLD}.`);
   });
 
@@ -50,19 +50,17 @@ describe("clearOutcome and clearMessage", () => {
   test("a recap from an earlier day names the date", () => {
     const at = new Date(2026, 11, 14, 10, 0).toISOString();
     const now = new Date(2026, 11, 15, 8, 0).getTime();
-    const o = clearOutcome(record({ at }), { noteExists: true, skipped: null, now });
+    const o = clearOutcome(record({ at }), { noteExists: true, skipped: null });
     expect(clearMessage(o, now)).toBe("Loaded recap from Dec 14 10:00: fix the status line");
   });
 
-  test("a recap older than 24 hours is not loaded: the pane record is from an old, unrelated session", () => {
-    const at = new Date(2026, 11, 14, 10, 0).toISOString();
-    const now = new Date(2026, 11, 16, 11, 0).getTime();
-    const o = clearOutcome(record({ at }), { noteExists: true, skipped: null, now });
-    expect(o).toEqual({ load: false, from: OLD, reason: "the recap is from Dec 14 10:00, too old to load" });
-    expect(clearMessage(o, now)).toBe(
-      `No recap loaded: the recap is from Dec 14 10:00, too old to load. This session starts empty. Resume the old one with claude --resume ${OLD}.`);
-    // 23 hours is still loaded.
-    expect(clearOutcome(record({ at }), { noteExists: true, skipped: null, now: Date.parse(at) + 23 * 3_600_000 }).load).toBe(true);
+  test("a recap from days ago still loads, and the message names its date", () => {
+    // A user back in their own pane after a weekend gets their recap; the date shows how old it is.
+    const at = new Date(2026, 11, 12, 17, 0).toISOString();
+    const now = new Date(2026, 11, 15, 9, 0).getTime();
+    const o = clearOutcome(record({ at }), { noteExists: true, skipped: null });
+    expect(o).toMatchObject({ load: true, from: OLD });
+    expect(clearMessage(o, now)).toBe("Loaded recap from Dec 12 17:00: fix the status line");
   });
 
   test("recapTime: HH:MM today, with the date on any other day", () => {
@@ -135,14 +133,14 @@ describe("recap session-start (the hook, run as a command)", () => {
     expect(out.systemMessage).toBe(`No recap loaded: none written. This session starts empty. Resume the old one with claude --resume ${OLD}.`);
   });
 
-  test("a pane record from days ago: too old to load, nothing loaded", () => {
+  test("a pane record from days ago: loads it and names the date", () => {
     const at = new Date(Date.now() - 3 * 86_400_000).toISOString();
     const dir = dataDir(true, at);
     const out = run(dir, NEW);
-    expect(out.systemMessage).toBe(
-      `No recap loaded: the recap is from ${recapTime(Date.parse(at), Date.now())}, too old to load. This session starts empty. Resume the old one with claude --resume ${OLD}.`);
-    expect(out.hookSpecificOutput).toBeUndefined();
-    expect(existsSync(join(dir, "loaded", `${NEW}.md`))).toBe(false);
+    expect(out.systemMessage).toBe(`Loaded recap from ${recapTime(Date.parse(at), Date.now())}: fix the status line`);
+    expect(out.systemMessage).toMatch(/^Loaded recap from [A-Z][a-z]{2} \d{1,2} \d\d:\d\d: /);
+    expect(out.hookSpecificOutput?.additionalContext).toContain("# Recap");
+    expect(existsSync(join(dir, "loaded", `${NEW}.md`))).toBe(true);
   });
 
   test("a pane with no record: no link to the old session, no resume id", () => {
@@ -194,23 +192,16 @@ describe("findPrevious, recordReady and clearedFrom", () => {
     expect(clearOutcome(p, NO)).toMatchObject({ load: false, from: mid, reason: "already loaded once" });
   });
 
-  test("a derived-from link is not refused as too old: it names the cleared session directly", () => {
-    const at = new Date(Date.now() - 3 * 86_400_000).toISOString();
-    expect(clearOutcome(record({ at, via: "derived-from" }), { noteExists: true, skipped: null }).load).toBe(true);
-    expect(clearOutcome(record({ at, via: "record" }), { noteExists: true, skipped: null }).load).toBe(false);
-  });
-
-  test("recordReady: only a record naming this session with a recap a clear would load", () => {
+  test("recordReady: only a record naming this session with a recap a clear would load, of any age", () => {
     const note = sessionNote(OLD);
     write(note, "# Recap");
-    const now = Date.parse(AT) + 60_000;
     const rec = { sessionId: OLD, root: OLD, note, summary: "", at: AT, reason: "manual" };
-    expect(recordReady(rec, OLD, now)).toBe(true);
-    expect(recordReady(rec, NEW, now)).toBe(false);
-    expect(recordReady({ ...rec, consumed: true }, OLD, now)).toBe(false);
-    expect(recordReady({ ...rec, note: "", loadedFrom: "x" }, OLD, now)).toBe(false);
-    expect(recordReady(rec, OLD, Date.parse(AT) + 25 * 3_600_000)).toBe(false);
-    expect(recordReady(null, OLD, now)).toBe(false);
+    expect(recordReady(rec, OLD)).toBe(true);
+    expect(recordReady(rec, NEW)).toBe(false);
+    expect(recordReady({ ...rec, consumed: true }, OLD)).toBe(false);
+    expect(recordReady({ ...rec, note: "", loadedFrom: "x" }, OLD)).toBe(false);
+    expect(recordReady({ ...rec, at: new Date(Date.now() - 3 * 86_400_000).toISOString() }, OLD)).toBe(true);
+    expect(recordReady(null, OLD)).toBe(false);
   });
 
   test("clearedFrom: the record names a new session, or loadedFrom names the cleared one", () => {
@@ -221,4 +212,75 @@ describe("findPrevious, recordReady and clearedFrom", () => {
     expect(clearedFrom({ ...rec, consumed: true }, OLD)).toBe(true);
     expect(clearedFrom(null, OLD)).toBe(false);
   });
+});
+
+describe("a late Stop after a clear (its reply wait ends after the new session started)", () => {
+  const BIN = join(import.meta.dir, "..", "..", "bin", "recap.ts");
+  const PANE = { HERDR_SESSION: "test", HERDR_PANE_ID: "p_late" };
+  const A = "aaaa0000-0000-4000-8000-00000000000a";
+  const B = "bbbb0000-0000-4000-8000-00000000000b";
+  const C = "cccc0000-0000-4000-8000-00000000000c";
+
+  function hook(dir: string, cmd: string, input: Record<string, unknown>) {
+    const out = spawnSync("bun", [BIN, cmd], {
+      input: JSON.stringify(input),
+      env: { PATH: process.env.PATH ?? "", HOME: dir, RECAP_DIR: dir, CLAUDE_CODE_ENTRYPOINT: "cli", HERDR_BIN_PATH: "false", ...PANE },
+      encoding: "utf8",
+    });
+    return JSON.parse(out.stdout || "{}") as { systemMessage?: string; hookSpecificOutput?: { additionalContext?: string } };
+  }
+
+  /** A finished turn: one typed prompt and its reply, small enough that the Stop hook schedules no trigger. */
+  function transcript(dir: string): string {
+    const ts = (s: number) => new Date(Date.now() - 60_000 + s * 1000).toISOString();
+    const path = join(dir, "a.jsonl");
+    writeFileSync(path, [
+      { type: "user", timestamp: ts(0), entrypoint: "cli", promptSource: "typed", cwd: dir, message: { role: "user", content: "fix the status line" } },
+      { type: "assistant", timestamp: ts(1), message: { id: "m1", role: "assistant", content: [{ type: "text", text: "done" }], usage: { input_tokens: 10, cache_read_input_tokens: 2_000 } } },
+    ].map((e) => JSON.stringify(e)).join("\n"));
+    return path;
+  }
+
+  const record = (dir: string) => JSON.parse(readFileSync(join(dir, "panes", "test--p_late.json"), "utf8"));
+
+  test("Stop A, clear to B (loads A), Stop A again, clear to C: C does not load A a second time", () => {
+    const dir = mkdtempSync(join(tmpdir(), "recap-late-"));
+    const t = transcript(dir);
+    hook(dir, "stop", { session_id: A, transcript_path: t, cwd: dir });
+    expect(record(dir)).toMatchObject({ sessionId: A, note: sessionNoteIn(dir, A) });
+
+    expect(hook(dir, "session-start", { session_id: B, source: "clear", transcript_path: "", cwd: dir }).systemMessage).toStartWith("Loaded recap from ");
+    expect(record(dir)).toMatchObject({ sessionId: B, root: A, loadedFrom: A, reason: "clear" });
+
+    hook(dir, "stop", { session_id: A, transcript_path: t, cwd: dir });
+    expect(record(dir)).toMatchObject({ sessionId: B, loadedFrom: A });
+    expect(readFileSync(join(dir, "ledger.jsonl"), "utf8")).toContain('"event":"keep record"');
+
+    const out = hook(dir, "session-start", { session_id: C, source: "clear", transcript_path: "", cwd: dir });
+    expect(out.systemMessage).toBe(`No recap loaded: already loaded once. This session starts empty. Resume the old one with claude --resume ${B}.`);
+    expect(out.hookSpecificOutput).toBeUndefined();
+  });
+
+  test("a clear that loaded nothing is kept too: the late Stop does not turn it into a load", () => {
+    const dir = mkdtempSync(join(tmpdir(), "recap-late-"));
+    const t = transcript(dir);
+    hook(dir, "stop", { session_id: A, transcript_path: t, cwd: dir });
+    // The loader's record for a clear that found no recap: note "" and no loadedFrom.
+    writePaneIn(dir, { sessionId: B, root: A, note: "", summary: "", at: new Date().toISOString(), reason: "clear" });
+    hook(dir, "stop", { session_id: A, transcript_path: t, cwd: dir });
+    expect(record(dir)).toMatchObject({ sessionId: B, note: "" });
+  });
+
+  test("a record from another chain in the pane is replaced as before", () => {
+    const dir = mkdtempSync(join(tmpdir(), "recap-late-"));
+    writePaneIn(dir, { sessionId: B, root: B, note: "", summary: "", at: new Date().toISOString(), reason: "clear", loadedFrom: C });
+    hook(dir, "stop", { session_id: A, transcript_path: transcript(dir), cwd: dir });
+    expect(record(dir)).toMatchObject({ sessionId: A, root: A });
+  });
+
+  const sessionNoteIn = (dir: string, id: string) => join(dir, "sessions", `${id}.md`);
+  function writePaneIn(dir: string, p: Record<string, unknown>) {
+    mkdirSync(join(dir, "panes"), { recursive: true });
+    writeFileSync(join(dir, "panes", "test--p_late.json"), JSON.stringify(p));
+  }
 });

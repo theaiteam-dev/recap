@@ -12,6 +12,10 @@ export interface RecapState {
   seq: number;
   /** Background jobs started and not reported back when the recap was written. */
   pending?: number;
+  /** The herdr pane the session runs in, "" outside herdr. */
+  pane?: string;
+  /** The T3 Code thread the session runs in, "" or absent outside T3. */
+  thread?: string;
 }
 
 export type ReadinessName = 'none' | 'running' | 'behind' | 'waiting' | 'current' | 'expiring' | 'cold'
@@ -52,11 +56,21 @@ export const isTurnRunning = (status: string | undefined): boolean => status !==
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 
-/** The recap's readiness for this session, or null when context is under the idle minimum. */
+/**
+ * Whether the state was written outside a herdr pane and a T3 thread. /clear loads no recap
+ * there (the loader keys on the pane or thread), so the line would promise what does not happen.
+ */
+const nowhere = (state: RecapState) => state.pane === '' && !state.thread
+
+/**
+ * The recap's readiness for this session, or null when context is under the idle minimum or the
+ * session runs outside a herdr pane and a T3 thread.
+ */
 export function readiness(input: ReadinessInput): Readiness | null {
   const { state, now, idleMin } = input
   const context = input.context ?? state?.context ?? 0
   if (context < idleMin) return null
+  if (state && nowhere(state)) return null
   const margin = input.marginMin ?? 5
   if (input.busy) return { name: 'running', line: 'recap updates when this turn ends' }
   if (!state || state.seq < 1 || !state.updatedAt) return { name: 'none', line: 'no recap for this session' }

@@ -96,9 +96,6 @@ export function skippedWhy(sessionId: string, ledger = join(DIR, "ledger.jsonl")
   return why;
 }
 
-/** A record's recap older than this is not loaded: the record most likely belongs to an old, unrelated session. */
-export const MAX_RECAP_AGE_MS = 24 * 3_600_000;
-
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /** Local time as HH:MM when `ms` falls on the same day as `now`, else "Mon D HH:MM". */
@@ -113,22 +110,18 @@ export type ClearOutcome =
   | { load: true; from: string; note: string; summary: string; at: string }
   | { load: false; from?: string; reason: string };
 
-/** Whether to load the previous session's recap, and if not, why. `now` defaults to the current time. */
+/**
+ * Whether to load the previous session's recap, and if not, why. A recap of any age loads: the
+ * message names its date when it is from another day (see clearMessage).
+ */
 export function clearOutcome(
   previous: Previous | null,
-  facts: { noteExists: boolean; skipped: string | null; now?: number },
+  facts: { noteExists: boolean; skipped: string | null },
 ): ClearOutcome {
   if (!previous) return { load: false, reason: "no link to the old session" };
   const from = previous.sessionId;
   if (previous.consumed || (!previous.note && previous.loadedFrom)) return { load: false, from, reason: "already loaded once" };
-  if (previous.note && facts.noteExists) {
-    const now = facts.now ?? Date.now();
-    const at = Date.parse(previous.at);
-    if (previous.via !== "derived-from" && Number.isFinite(at) && now - at > MAX_RECAP_AGE_MS) {
-      return { load: false, from, reason: `the recap is from ${recapTime(at, now)}, too old to load` };
-    }
-    return { load: true, from, note: previous.note, summary: previous.summary, at: previous.at };
-  }
+  if (previous.note && facts.noteExists) return { load: true, from, note: previous.note, summary: previous.summary, at: previous.at };
   if (facts.skipped) return { load: false, from, reason: `session was skipped (${facts.skipped})` };
   return { load: false, from, reason: "none written" };
 }
@@ -138,9 +131,19 @@ export function clearOutcome(
  * record names the session and clearOutcome would load it. A record sessionStart wrote for a new
  * session (no note yet) does not count until that session's own Stop hook writes its recap.
  */
-export function recordReady(record: PaneState | null, sessionId: string, now: number = Date.now()): boolean {
+export function recordReady(record: PaneState | null, sessionId: string): boolean {
   if (!record || record.sessionId !== sessionId) return false;
-  return clearOutcome({ ...record, via: "record" }, { noteExists: Boolean(record.note) && existsSync(record.note), skipped: null, now }).load;
+  return clearOutcome({ ...record, via: "record" }, { noteExists: Boolean(record.note) && existsSync(record.note), skipped: null }).load;
+}
+
+/**
+ * Whether a Stop hook of `sessionId` must leave the record alone: a clear's loader (reason
+ * "clear") already wrote a later session of the same chain into it. A Stop whose reply wait ends
+ * after the clear would otherwise point the record back at the cleared session, and the next
+ * clear would load the same recap again.
+ */
+export function heldByLaterSession(record: PaneState | null, sessionId: string, root: string): boolean {
+  return record !== null && record.sessionId !== sessionId && record.root === root && record.reason === "clear";
 }
 
 /**

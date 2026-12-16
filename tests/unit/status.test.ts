@@ -118,6 +118,21 @@ describe("readiness line", () => {
     expect(r?.name).toBe("current");
   });
 
+  test("no line in a plain terminal: the state names no herdr pane and no T3 thread, and /clear loads nothing there", () => {
+    const plain = { ...state("state-current"), pane: "", thread: "" };
+    for (const m of [10, 57, 70]) expect(readiness({ state: plain, now: minutesAfterCall(m), idleMin: IDLE_MIN })).toBeNull();
+    expect(readiness({ state: plain, busy: true, now: minutesAfterCall(10), idleMin: IDLE_MIN })).toBeNull();
+    expect(readiness({ state: plain, lastEntryAt: entryAt("transcript-interrupted"), now: minutesAfterCall(10), idleMin: IDLE_MIN })).toBeNull();
+    // A state file from before the thread field, written outside herdr.
+    const { thread: _, ...old } = plain;
+    expect(readiness({ state: old, now: minutesAfterCall(10), idleMin: IDLE_MIN })).toBeNull();
+  });
+
+  test("a T3 thread or a herdr pane alone is enough for the line", () => {
+    expect(readiness({ state: { ...state("state-current"), pane: "", thread: "t-1" }, now: minutesAfterCall(10), idleMin: IDLE_MIN })?.name).toBe("current");
+    expect(readiness({ state: { ...state("state-current"), pane: "p_1", thread: "" }, now: minutesAfterCall(10), idleMin: IDLE_MIN })?.name).toBe("current");
+  });
+
   test("no line under the idle minimum; live context wins over the state's", () => {
     expect(readiness({ state: state("state-current"), now: minutesAfterCall(10), idleMin: 200_000 })).toBeNull();
     expect(readiness({ state: state("state-current"), context: 90_000, now: minutesAfterCall(10), idleMin: IDLE_MIN })).toBeNull();
@@ -166,5 +181,7 @@ test("the Stop hook records unreported background jobs in the state file, not te
   });
   const s = JSON.parse(readFileSync(join(dir, "sessions", `${id}.json`), "utf8")) as RecapState;
   expect(s.pending).toBe(1);
-  expect(readiness({ state: s, now: Date.now(), idleMin: IDLE_MIN })?.line).toBe("recap waiting on 1 background job");
+  // Run outside herdr, the state names no pane; the line needs one.
+  expect(s.pane).toBe("");
+  expect(readiness({ state: { ...s, pane: "p_1" }, now: Date.now(), idleMin: IDLE_MIN })?.line).toBe("recap waiting on 1 background job");
 });

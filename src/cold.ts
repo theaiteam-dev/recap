@@ -72,7 +72,7 @@ export interface ColdPromptInput {
   ttlMinutes: number;
   marginMinutes: number;
   recapCurrent: boolean;
-  /** The pane or thread record names this session with a recap /clear would load (see recordReady in previous.ts). */
+  /** The pane or thread record names this session with a recap /clear would load (see recordReady in previous.ts). The notice names /clear only then. */
   paneReady: boolean;
   /** A person typed the prompt (see typedByUser). */
   fromUser: boolean;
@@ -100,7 +100,9 @@ export function coldPrompt(i: ColdPromptInput): ColdPrompt {
   }
   const expired = i.idleMinutes > i.ttlMinutes;
   if (!i.block || !i.fromUser || !expired || !i.recapCurrent || !i.paneReady) {
-    return { action: "notice", message: `recap: the cache is cold (${idle}) and this session holds ${size}. This prompt re-caches all of it. /clear resumes from the recap instead.` };
+    // Point at /clear only when it would load the recap here.
+    const clear = i.paneReady ? " /clear resumes from the recap instead." : "";
+    return { action: "notice", message: `recap: the cache is cold (${idle}) and this session holds ${size}. This prompt re-caches all of it.${clear}` };
   }
   return {
     action: "block",

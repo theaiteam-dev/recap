@@ -62,9 +62,9 @@ Add the hooks to `~/.claude/settings.json`:
 ```json
 {
   "hooks": {
-    "Stop": [{ "hooks": [{ "type": "command", "command": "bun ~/recap/bin/recap.ts stop" }] }],
-    "SessionStart": [{ "matcher": "clear", "hooks": [{ "type": "command", "command": "bun ~/recap/bin/recap.ts session-start" }] }],
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "bun ~/recap/bin/recap.ts prompt" }] }]
+    "Stop": [{ "hooks": [{ "type": "command", "command": "f=~/recap/bin/recap.ts; [ -f \"$f\" ] && bun \"$f\" stop || true" }] }],
+    "SessionStart": [{ "matcher": "clear", "hooks": [{ "type": "command", "command": "f=~/recap/bin/recap.ts; [ -f \"$f\" ] && bun \"$f\" session-start || true" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "f=~/recap/bin/recap.ts; [ -f \"$f\" ] && bun \"$f\" prompt || true" }] }]
   }
 }
 ```

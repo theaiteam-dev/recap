@@ -5,13 +5,16 @@ const PANE = 'recap-note'
 type Found = { path: string; summary: string; isLoaded: boolean }
 
 // The data directory, in the same order as dataDir() in src/env.ts: RECAP_DIR, then the legacy
-// SKIM_HANDOFF_DIR, then ~/.cache/recap if it exists, else ~/.cache/skim-handoff.
+// SKIM_HANDOFF_DIR (empty counts as unset), then ~/.cache/recap if it holds data (ledger.jsonl,
+// sessions/, panes/ or loaded/), else ~/.cache/skim-handoff if it exists, else ~/.cache/recap.
 // The old names are read for one release.
 const dataDir = async ($: any): Promise<string> => {
-  const explicit = (await $.env.get('RECAP_DIR')) ?? (await $.env.get('SKIM_HANDOFF_DIR'))
+  const explicit = (await $.env.get('RECAP_DIR')) || (await $.env.get('SKIM_HANDOFF_DIR'))
   if (explicit) return explicit
   const cache = `${await $.env.get('HOME')}/.cache`
-  if (await $.fs.exists(`${cache}/recap`)) return `${cache}/recap`
+  for (const entry of ['ledger.jsonl', 'sessions', 'panes', 'loaded']) {
+    if (await $.fs.exists(`${cache}/recap/${entry}`)) return `${cache}/recap`
+  }
   return (await $.fs.exists(`${cache}/skim-handoff`)) ? `${cache}/skim-handoff` : `${cache}/recap`
 }
 

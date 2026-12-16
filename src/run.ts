@@ -4,7 +4,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { setting } from "./env.ts";
+import { DIR, setting } from "./env.ts";
 import { notify, paneAgent, paneBoxEmpty, sendClear } from "./herdr.ts";
 import { buildNote, repoState, summaryLine } from "./note.ts";
 import {
@@ -50,7 +50,8 @@ function writeNote(state: SessionState, s: Session): string {
 
 function schedule(state: SessionState, reason: "size" | "idle", delaySeconds: number): void {
   const child = spawn("setsid", ["sh", "-c", `sleep ${Math.max(1, Math.round(delaySeconds))}; exec bun "${BIN}" fire "${state.sessionId}" ${state.seq} ${reason}`], {
-    detached: true, stdio: "ignore", env: process.env,
+    // Pin the data directory so the trigger reads the same files the Stop hook wrote.
+    detached: true, stdio: "ignore", env: { ...process.env, RECAP_DIR: DIR },
   });
   child.unref();
   log("schedule", { session: state.sessionId, reason, delaySeconds: Math.round(delaySeconds), context: state.context });

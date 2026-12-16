@@ -4,7 +4,8 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { clockTime, isTurnRunning, lastTurnEntryAt, readiness, type RecapState } from "../../src/status.ts";
+import { clockTime, isTurnRunning, lastTurnEntryAt, readiness, recordKey, turnEntries, type RecapState } from "../../src/status.ts";
+import { paneKey } from "../../src/state.ts";
 
 const FIXTURES = join(import.meta.dir, "..", "fixtures", "status");
 const state = (name: string) => JSON.parse(readFileSync(join(FIXTURES, `${name}.json`), "utf8")) as RecapState;
@@ -143,6 +144,64 @@ describe("readiness line", () => {
     expect(readiness({ state: state("state-current"), context: 90_000, now: minutesAfterCall(10), idleMin: IDLE_MIN })).toBeNull();
     expect(readiness({ state: null, now: minutesAfterCall(10), idleMin: IDLE_MIN })).toBeNull();
     expect(readiness({ state: state("state-current"), context: 100_000, now: minutesAfterCall(10), idleMin: IDLE_MIN })?.line).toContain("· 100k ·");
+  });
+});
+
+describe("new conversation inside the tolerance", () => {
+  const UPDATED = Date.parse("2026-12-16T14:02:00.000Z");
+  const at = (ms: number) => new Date(UPDATED + ms).toISOString();
+  const tail = (entries: unknown[]) => entries.map((e) => JSON.stringify(e)).join("\n");
+  const said = (ts: string) => ({ type: "assistant", timestamp: ts, message: { role: "assistant", content: [{ type: "text", text: "x" }] } });
+  const typed = (ts: string) => ({ type: "user", timestamp: ts, message: { role: "user", content: "now add tests" }, promptSource: "typed" });
+  const interrupted = (ts: string) => ({ type: "user", timestamp: ts, message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } });
+  const check = (entries: unknown[]) => readiness({ state: state("state-current"), ...turnEntries(tail(entries)), now: minutesAfterCall(10), idleMin: IDLE_MIN });
+
+  test("behind: a prompt 0.5 s and an interruption 1 s after the recap was written", () => {
+    expect(check([said("2026-12-16T14:01:50.000Z"), typed(at(500)), interrupted(at(1000))])?.name).toBe("behind");
+  });
+
+  test("behind: a prompt inside the tolerance followed only by a partial reply", () => {
+    expect(check([said("2026-12-16T14:01:50.000Z"), typed(at(500)), said(at(1500))])?.name).toBe("behind");
+  });
+
+  test("current: the saved turn's own assistant entries written inside the tolerance", () => {
+    expect(check([typed("2026-12-16T14:00:00.000Z"), said(at(-100)), said(at(1500))])?.name).toBe("current");
+  });
+
+  test("turnEntries finds the last turn entry and the last user entry", () => {
+    expect(turnEntries(tail([typed(at(0)), said(at(10)), { type: "system", timestamp: at(20) }]))).toEqual({ lastEntryAt: UPDATED + 10, lastUserEntryAt: UPDATED });
+    expect(turnEntries("")).toEqual({});
+  });
+});
+
+describe("the pane or thread record names another session", () => {
+  const OTHER = "cccc3333-0000-4000-8000-000000000003";
+  test("cold and expiring lines drop the /clear claim when the record names another session", () => {
+    const s = state("state-current");
+    expect(readiness({ state: s, recordSession: OTHER, now: minutesAfterCall(70), idleMin: IDLE_MIN }))
+      .toEqual({ name: "cold", line: "cache cold · this pane's recap belongs to another session" });
+    expect(readiness({ state: s, recordSession: OTHER, now: minutesAfterCall(56), idleMin: IDLE_MIN }))
+      .toEqual({ name: "expiring", line: "cache expires in 4 min · this pane's recap belongs to another session" });
+  });
+
+  test("a record naming this session, or no record read, keeps the claim", () => {
+    const s = state("state-current");
+    for (const recordSession of [s.sessionId, undefined]) {
+      expect(readiness({ state: s, recordSession, now: minutesAfterCall(70), idleMin: IDLE_MIN })?.line).toBe("cache cold · /clear resumes from the recap");
+    }
+  });
+
+  test("recordKey is the loader's paneKey", () => {
+    const envs = [
+      { HERDR_PANE_ID: "w1-2", HERDR_SESSION: "main" },
+      { HERDR_PANE_ID: "w1/2 x" },
+      { T3CODE_THREAD_ID: "mcp:launch:5766f73f" },
+      { T3CODE_THREAD_ID: "mcp:x", HERDR_PANE_ID: "w1-2", CLAUDE_CODE_ENTRYPOINT: "t3-code" },
+      { HERDR_PANE_ID: "w1-2", CLAUDE_CODE_ENTRYPOINT: "t3-code" },
+      {},
+    ];
+    for (const env of envs) expect(recordKey(env)).toBe(paneKey(env));
+    expect(recordKey({ HERDR_PANE_ID: "w1-2", HERDR_SESSION: "main" })).toBe("main--w1-2");
   });
 });
 

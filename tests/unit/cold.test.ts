@@ -61,6 +61,13 @@ test("the notice names /clear only when /clear would load the recap", () => {
   }
 });
 
+test("in a T3 thread the hook never blocks and the notice does not name /clear: T3's own /clear loads no recap yet (#12)", () => {
+  for (const block of [true, false]) {
+    expect(coldPrompt({ ...cold, block, t3: true })).toEqual({ action: "notice", message: NOTICE_NO_CLEAR });
+    expect(coldPrompt({ ...cold, block, t3: true, prompt: `${MARKER} x` })).toEqual({ action: "notice", message: NOTICE_NO_CLEAR });
+  }
+});
+
 test("a prompt not typed by the user gets the notice, not a block", () => {
   expect(coldPrompt({ ...cold, fromUser: false })).toEqual({ action: "notice", message: NOTICE });
   expect(coldPrompt({ ...cold, fromUser: false, prompt: `${MARKER} x` }).action).toBe("notice");
@@ -88,15 +95,23 @@ test("the T3 Code prefix line is removed before the marker check and from the ec
   expect(d.action === "block" && d.reason).not.toContain("T3 Code:");
 });
 
+test("a T3 session found by its thread id alone (entrypoint unset) counts sdk prompts as typed, as the key logic does", () => {
+  const env = { T3CODE_THREAD_ID: "mcp:recap-unit-thread" };
+  expect(typedByUser("sdk", "fix it", env)).toBe(true);
+  expect(typedByUser("sdk", `${T3}fix it`, env)).toBe(false);
+  expect(typedByUser("sdk", "fix it", { HERDR_PANE_ID: "w1-2" })).toBe(false);
+});
+
 test("a prompt counts as typed by the user only when the source says user, or no source is given and it has no harness tag", () => {
   expect(typedByUser("user", "fix it")).toBe(true);
   for (const source of ["system", "loop_wakeup", "schedule_wakeup", "sdk", "poll_event"]) expect(typedByUser(source, "fix it")).toBe(false);
   expect(typedByUser(undefined, "fix it")).toBe(true);
   // T3 Code: composer prompts arrive as "sdk"; messages through T3's tools carry the prefix.
-  expect(typedByUser("sdk", "fix it", "t3-code")).toBe(true);
-  expect(typedByUser("sdk", `${T3}fix it`, "t3-code")).toBe(false);
-  expect(typedByUser("sdk", "<task-notification>\n</task-notification>", "t3-code")).toBe(false);
-  expect(typedByUser("sdk", "fix it", "sdk-ts")).toBe(false);
+  const t3 = { CLAUDE_CODE_ENTRYPOINT: "t3-code" };
+  expect(typedByUser("sdk", "fix it", t3)).toBe(true);
+  expect(typedByUser("sdk", `${T3}fix it`, t3)).toBe(false);
+  expect(typedByUser("sdk", "<task-notification>\n</task-notification>", t3)).toBe(false);
+  expect(typedByUser("sdk", "fix it", { CLAUDE_CODE_ENTRYPOINT: "sdk-ts" })).toBe(false);
   expect(typedByUser(undefined, "<task-notification>\n<task-id>a</task-id>\n</task-notification>")).toBe(false);
   expect(typedByUser(undefined, "<teammate-message teammate_id=\"x\">hi</teammate-message>")).toBe(false);
   expect(typedByUser(undefined, "<agent-message from=\"x\">hi</agent-message>")).toBe(false);
@@ -157,4 +172,27 @@ test("the recap is missing when the note file does not exist or no Stop hook ran
   expect(recapCurrent(note, transcript, "2026-12-16T10:00:00.000Z")).toBe(false);
   const other = files(true);
   expect(recapCurrent(other.note, other.transcript, "")).toBe(false);
+});
+
+test("the recap is behind when a prompt and an interruption land inside the 2 s tolerance", () => {
+  const { note, transcript } = files(true);
+  writeFileSync(transcript, [line("assistant", "2026-12-16T09:59:30.000Z"), line("user", "2026-12-16T10:00:00.500Z", {}, "now add tests"),
+    line("user", "2026-12-16T10:00:01.000Z", {}, [{ type: "text", text: "[Request interrupted by user]" }])].join("\n"));
+  setMtime(transcript, "2026-12-16T10:00:01.000Z");
+  expect(recapCurrent(note, transcript, "2026-12-16T10:00:00.000Z")).toBe(false);
+});
+
+test("the recap is behind when a prompt inside the tolerance is followed only by a partial reply", () => {
+  const { note, transcript } = files(true);
+  writeFileSync(transcript, [line("assistant", "2026-12-16T09:59:30.000Z"), line("user", "2026-12-16T10:00:00.500Z", {}, "now add tests"),
+    line("assistant", "2026-12-16T10:00:01.500Z")].join("\n"));
+  setMtime(transcript, "2026-12-16T10:00:01.500Z");
+  expect(recapCurrent(note, transcript, "2026-12-16T10:00:00.000Z")).toBe(false);
+});
+
+test("the recap stays current when only the saved turn's assistant tail lands inside the tolerance", () => {
+  const { note, transcript } = files(true);
+  writeFileSync(transcript, [line("user", "2026-12-16T09:59:00.000Z"), line("assistant", "2026-12-16T10:00:01.500Z")].join("\n"));
+  setMtime(transcript, "2026-12-16T10:00:01.500Z");
+  expect(recapCurrent(note, transcript, "2026-12-16T10:00:00.000Z")).toBe(true);
 });

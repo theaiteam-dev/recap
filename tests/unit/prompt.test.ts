@@ -125,14 +125,21 @@ test("a 5-minute cache is not blocked seconds after the reply, and is blocked on
   expect((run(setup({ idleMinutes: 6, ttlMinutes: 5 }), { source: "user", prompt: "fix it" }) as { decision?: string }).decision).toBe("block");
 });
 
-test("in a T3 thread, a prompt typed in the composer (source sdk) to an expired cache with a thread record is blocked", () => {
-  const out = run(setup({ recordFile: THREAD_FILE }), { source: "sdk", prompt: "fix it" }, true, THREAD) as { decision?: string };
-  expect(out.decision).toBe("block");
+// Until #12, /clear typed in T3's composer starts a session with source "startup", which loads no
+// recap. So in a T3 thread the hook never blocks and the notice does not name /clear.
+test("in a T3 thread, a prompt typed in the composer (source sdk) to an expired cache with a thread record gets the notice without /clear", () => {
+  expect(run(setup({ recordFile: THREAD_FILE }), { source: "sdk", prompt: "fix it" }, true, THREAD)).toEqual(NOTICE_NO_CLEAR);
+  expect(run(setup({ recordFile: THREAD_FILE }), { source: "sdk", prompt: "fix it" }, false, THREAD)).toEqual(NOTICE_NO_CLEAR);
 });
 
-test("in a T3 thread, a prompt sent through T3's tools gets the notice, not a block", () => {
+test("a T3 thread found by its thread id alone (entrypoint unset) is treated the same", () => {
+  const place = { T3CODE_THREAD_ID: THREAD.T3CODE_THREAD_ID };
+  expect(run(setup({ recordFile: THREAD_FILE }), { source: "sdk", prompt: "fix it" }, true, place)).toEqual(NOTICE_NO_CLEAR);
+});
+
+test("in a T3 thread, a prompt sent through T3's tools gets the notice", () => {
   const out = run(setup({ recordFile: THREAD_FILE }), { source: "sdk", prompt: `${TOOLS_LINE}\n\nfix it` }, true, THREAD);
-  expect(out).toEqual(NOTICE);
+  expect(out).toEqual(NOTICE_NO_CLEAR);
 });
 
 test("in a T3 thread, a herdr pane record does not count: /clear in the thread would not load it", () => {

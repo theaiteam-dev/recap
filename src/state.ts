@@ -7,6 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeF
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { DIR, setting } from "./env.ts";
+import { inT3, recordKey, threadKey } from "./status.ts";
 
 export { DIR };
 
@@ -49,29 +50,18 @@ const sessionFile = (id: string) => join(DIR, "sessions", `${id}.json`);
 export const loadedNote = (id: string) => join(DIR, "loaded", `${id}.md`);
 const loadedFile = (id: string) => join(DIR, "loaded", `${id}.json`);
 
-const safe = (key: string) => key.replace(/[^A-Za-z0-9_.-]/g, "_");
-export const threadKey = (thread: string) => safe(`t3--${thread}`);
-
-/**
- * Whether the session runs in a T3 Code thread. T3 can itself run inside a herdr pane, and then
- * every thread shares the pane's HERDR_PANE_ID, so the thread wins over the pane.
- */
-export const inT3 = (env: NodeJS.ProcessEnv = process.env) => env.CLAUDE_CODE_ENTRYPOINT === "t3-code" || Boolean(env.T3CODE_THREAD_ID);
+export { inT3, threadKey };
 /** The T3 Code thread the session runs in, or "". */
 export const thisThread = (env: NodeJS.ProcessEnv = process.env) => (inT3(env) ? env.T3CODE_THREAD_ID ?? "" : "");
 /** The herdr pane the session runs in, or "" (also in a T3 thread started inside herdr). */
 export const thisPane = (env: NodeJS.ProcessEnv = process.env) => (inT3(env) ? "" : env.HERDR_PANE_ID ?? "");
 
 /**
- * The record key for the place the session runs, used by the Stop hook, the trigger, the loader
- * and the prompt hook alike: the T3 Code thread, else the herdr pane (pane ids repeat across herdr
- * sessions, so the key carries both), else "" (no timer).
+ * The record key for the place the session runs, used by the Stop hook, the trigger, the loader,
+ * the prompt hook and the recap-note mod alike (recordKey in status.ts): the T3 Code thread, else
+ * the herdr pane (pane ids repeat across herdr sessions, so the key carries both), else "" (no timer).
  */
-export function paneKey(env: NodeJS.ProcessEnv = process.env): string {
-  if (inT3(env)) return env.T3CODE_THREAD_ID ? threadKey(env.T3CODE_THREAD_ID) : "";
-  const pane = env.HERDR_PANE_ID;
-  return pane ? safe(`${env.HERDR_SESSION ?? "default"}--${pane}`) : "";
-}
+export const paneKey = (env: NodeJS.ProcessEnv = process.env): string => recordKey(env);
 const paneFile = (key: string) => join(DIR, "panes", `${key}.json`);
 
 export function write(path: string, text: string): void {

@@ -1,6 +1,6 @@
 import "../setup.ts"; // first: isolates the test from live data and real CLIs, from any directory
 import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { derivedFromClear } from "../../src/previous.ts";
@@ -311,6 +311,18 @@ test("auto-clear never sends to a thread other than the one whose hook scheduled
   expect(calls()).toEqual([]);
 });
 
+test("auto-clear stands down when a later session of the chain holds the thread record", async () => {
+  process.env.RECAP_AUTOCLEAR = "1";
+  show();
+  const s = t3Session();
+  const later = { sessionId: `later-${s.sessionId}`, root: s.root, note: "", summary: "", at: new Date().toISOString(), reason: "clear", loadedFrom: s.sessionId };
+  writePane(threadKey(THREAD), later);
+  await fire(s.sessionId, 1, "idle");
+  expect(lastFire(s.sessionId)).toMatchObject({ outcome: "user returned", holder: later.sessionId });
+  expect(calls().filter((c) => c[1] === "send")).toEqual([]);
+  expect(readPane(threadKey(THREAD))).toEqual(later);
+});
+
 test("auto-clear sends nothing when the thread cannot be read", async () => {
   process.env.RECAP_AUTOCLEAR = "1";
   delete process.env.T3_STUB_SHOW;
@@ -380,6 +392,25 @@ test("with no derived-from entry, or one from another via, the loader falls back
   }
 });
 
+test("the loader leaves the record alone when the recap cannot be read, so a later clear can retry", async () => {
+  const old = t3Session();
+  // The note path exists but is a directory, so reading it fails after the existence check.
+  rmSync(sessionNote(old.sessionId));
+  mkdirSync(sessionNote(old.sessionId));
+  const before = readPane(threadKey(THREAD));
+  const fresh = `new-${old.sessionId}`;
+  expect(() => sessionStart({ source: "clear", session_id: fresh, transcript_path: "" })).toThrow();
+  expect(readPane(threadKey(THREAD))).toEqual(before!);
+  expect(existsSync(loadedNote(fresh))).toBe(false);
+  expect(readLoaded(fresh)).toBeNull();
+  // Once the recap is readable, the same clear loads it.
+  rmSync(sessionNote(old.sessionId), { recursive: true });
+  write(sessionNote(old.sessionId), "# Recap\nretry works");
+  const out = await captureStdout(() => sessionStart({ source: "clear", session_id: fresh, transcript_path: "" }));
+  expect(out).toContain("retry works");
+  expect(readPane(threadKey(THREAD))).toMatchObject({ sessionId: fresh, loadedFrom: old.sessionId });
+});
+
 // ---------- the Stop hook in a T3 thread ----------
 
 const spawned: number[] = [];
@@ -443,6 +474,18 @@ test("the Stop hook in T3 inside herdr keys on the thread and targets it", async
   expect(existsSync(join(DIR, "panes", "main--w9-9.json"))).toBe(false);
 });
 
+test("a late Stop whose thread a later session holds keeps the record and schedules nothing", async () => {
+  show();
+  const id = `stop-late-${process.pid}`;
+  const later = { sessionId: `later-${id}`, root: id, note: "", summary: "", at: new Date().toISOString(), reason: "clear", loadedFrom: id };
+  writePane(threadKey(THREAD), later);
+  const state = await stopT3(id);
+  expect(readPane(threadKey(THREAD))).toEqual(later);
+  expect(ledger(id, "schedule")).toEqual([]);
+  expect(ledger(id, "skip arm")[0]).toMatchObject({ holder: later.sessionId });
+  expect(state.trigger).toBeUndefined();
+});
+
 test("a new turn kills the previous turn's sleeping trigger and logs it as user returned", async () => {
   show();
   const id = `stop-pileup-${process.pid}`;
@@ -454,3 +497,34 @@ test("a new turn kills the previous turn's sleeping trigger and logs it as user 
   expect(alive(second.pid)).toBe(true);
   expect(ledger(id, "fire")).toEqual([expect.objectContaining({ reason: "size", outcome: "user returned", cancelled: true })]);
 });
+
+// ---------- the trigger in a herdr pane ----------
+
+test("the herdr trigger stands down when a later session of the chain holds the pane record", () => {
+  const dir = tmp();
+  const log = join(dir, "herdr.log");
+  const id = `herdr-late-${process.pid}`;
+  const transcript = join(dir, "t.jsonl");
+  writeFileSync(transcript, lines([{ ...t3User("work"), entrypoint: "cli" }, reply("done")]));
+  const t = new Date(Date.now() - 60_000); utimesSync(transcript, t, t);
+  mkdirSync(join(dir, "sessions"), { recursive: true });
+  mkdirSync(join(dir, "panes"), { recursive: true });
+  writeFileSync(join(dir, "sessions", `${id}.json`), JSON.stringify({
+    sessionId: id, root: id, transcript, cwd: dir, pane: "p1", context: 150_000, lastCallAt: new Date(Date.now() - 60_000).toISOString(),
+    ttlMinutes: 60, summary: "work", updatedAt: new Date().toISOString(), seq: 1,
+  }));
+  const later = { sessionId: `later-${id}`, root: id, note: "", summary: "", at: new Date().toISOString(), reason: "clear", loadedFrom: id };
+  writeFileSync(join(dir, "panes", "test--p1.json"), JSON.stringify(later));
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !/^(RECAP_|SKIM_HANDOFF_|HERDR_|T3_|T3CODE_|CLAUDE_CODE_ENTRYPOINT$)/.test(k)) env[k] = v;
+  Object.assign(env, {
+    RECAP_DIR: dir, RECAP_AUTOCLEAR: "1", HERDR_SESSION: "test", HERDR_PANE_ID: "p1",
+    HERDR_BIN_PATH: join(FIXTURES, "herdr-stub.ts"), HERDR_STUB_LOG: log, HERDR_STUB_SESSION: id,
+  });
+  Bun.spawnSync(["bun", join(import.meta.dir, "..", "..", "bin", "recap.ts"), "fire", id, "1", "idle"], { env });
+  const fires = readFileSync(join(dir, "ledger.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>).filter((e) => e.event === "fire");
+  expect(fires).toEqual([expect.objectContaining({ outcome: "user returned", holder: later.sessionId })]);
+  const herdrCalls = readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l) as string[]);
+  expect(herdrCalls.some((c) => c[1] === "prompt")).toBe(false);
+  expect(JSON.parse(readFileSync(join(dir, "panes", "test--p1.json"), "utf8"))).toEqual(later);
+}, 15_000);

@@ -1,5 +1,5 @@
 import type { Register } from 'claude-code'
-import { isTurnRunning, lastTurnEntryAt, readiness, type RecapState } from './status'
+import { isTurnRunning, readiness, recordKey, turnEntries, type RecapState, type TurnEntries } from './status'
 
 const PANE = 'recap-note'
 
@@ -44,14 +44,27 @@ const idleMin = async ($: any): Promise<number> => {
   return Number.isFinite(v) && v > 0 ? v : 100_000
 }
 
-// The tail of the transcript is enough to find the last turn entry.
+// The tail of the transcript is enough to find the last turn entries.
 const TAIL = 256 * 1024
-const lastEntryAt = async ($: any, path: string): Promise<number | undefined> => {
-  if (!path) return undefined
+const lastEntries = async ($: any, path: string): Promise<TurnEntries> => {
+  if (!path) return {}
   try {
     const { size } = await $.fs.stat(path)
     const offset = Math.max(0, size - TAIL)
-    return lastTurnEntryAt(await $.fs.read(path, { offset, length: size - offset }))
+    return turnEntries(await $.fs.read(path, { offset, length: size - offset }))
+  } catch { return {} }
+}
+
+// The session the pane's record names (panes/<key>.json, the file the loader reads on /clear),
+// with the key worked out as the hooks do. Undefined when there is no key or no readable record.
+const recordSession = async ($: any, dir: string): Promise<string | undefined> => {
+  const names = ['CLAUDE_CODE_ENTRYPOINT', 'T3CODE_THREAD_ID', 'HERDR_PANE_ID', 'HERDR_SESSION']
+  const values = await Promise.all(names.map((n) => $.env.get(n)))
+  const key = recordKey(Object.fromEntries(names.map((n, i) => [n, values[i] ?? undefined])))
+  if (!key) return undefined
+  try {
+    const id = JSON.parse(await $.fs.read(`${dir}/panes/${key}.json`)).sessionId
+    return typeof id === 'string' ? id : undefined
   } catch { return undefined }
 }
 
@@ -66,7 +79,7 @@ const showStatus = async ($: any) => {
     const transcript: string = info.transcriptPath ?? ''
     // $.session.turns() counts the /clear itself, so "no prompt yet" is: no turn entry since the load.
     if (note?.isLoaded) {
-      const last = await lastEntryAt($, transcript)
+      const last = (await lastEntries($, transcript)).lastEntryAt
       if (last === undefined || !(last > (note.loadedAt ?? 0))) {
         return $.ui.status(`cleared · was: ${note.summary.slice(0, 70) || 'see the recap'} · /note`)
       }
@@ -79,7 +92,8 @@ const showStatus = async ($: any) => {
     const status = readiness({
       state,
       context,
-      lastEntryAt: await lastEntryAt($, transcript),
+      ...(await lastEntries($, transcript)),
+      recordSession: await recordSession($, dir),
       busy: isTurnRunning(info.state?.status),
       cacheExpiresAt: usage.promptCache?.expiresAt,
       now,

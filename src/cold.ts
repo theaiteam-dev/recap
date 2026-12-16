@@ -1,42 +1,26 @@
 // What the UserPromptSubmit hook does with a prompt sent to a large session whose cache has
 // gone cold: nothing, a notice, or (with RECAP_BLOCK_COLD=1) a block that makes no model call.
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { inT3, turnEntries, uncovered } from "./status.ts";
 
 /** A prompt that starts with this goes through even when blocking is on. */
 export const MARKER = "++";
-/** Slack between the Stop hook's state write and the transcript's last write (same as the trigger's check). */
-const TOLERANCE_MS = 2000;
-
-/** Transcript entries that do not change the conversation the recap covers: local commands such as /context. */
-const LOCAL_COMMAND = /^\s*<(local-command-|command-name>)/;
 
 /**
- * Whether the recap on disk covers the whole session: the note exists and no user or assistant
- * entry reached the transcript after the Stop hook saved the state (an interrupted turn runs no
- * Stop hook). Other entries do not count: Claude Code writes bookkeeping lines between turns, a
- * blocked prompt adds a system line, and a local command (/context) adds isMeta and
- * local-command lines.
+ * Whether the recap on disk covers the whole session: the note exists and the transcript holds no
+ * conversation newer than the recap (see uncovered in status.ts, which the mod's status line uses
+ * too). A user entry written after the Stop hook saved the state is a new turn, even a second
+ * later (an interrupted turn runs no Stop hook); an assistant entry counts only past the 2 s
+ * tolerance, since it can be the saved turn's own reply written late. Other entries do not count:
+ * Claude Code writes bookkeeping lines between turns, a blocked prompt adds a system line, and a
+ * local command (/context) adds isMeta and local-command lines.
  */
 export function recapCurrent(notePath: string, transcriptPath: string, updatedAt: string): boolean {
   const saved = Date.parse(updatedAt);
   if (!Number.isFinite(saved) || !existsSync(notePath) || !existsSync(transcriptPath)) return false;
-  if (statSync(transcriptPath).mtimeMs <= saved + TOLERANCE_MS) return true;
-  const lines = readFileSync(transcriptPath, "utf8").split("\n");
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]!;
-    if (!line.includes('"type":"user"') && !line.includes('"type":"assistant"')) continue;
-    let entry: { type?: string; timestamp?: string; isMeta?: boolean; message?: { content?: unknown } };
-    try { entry = JSON.parse(line); } catch { continue; }
-    if (entry.type !== "user" && entry.type !== "assistant") continue;
-    if (entry.isMeta) continue;
-    const content = entry.message?.content;
-    if (typeof content === "string" && LOCAL_COMMAND.test(content)) continue;
-    const ts = Date.parse(entry.timestamp ?? "");
-    if (!Number.isFinite(ts)) continue;
-    // Entries are in time order, so the newest conversation entry decides.
-    return ts <= saved + TOLERANCE_MS;
-  }
-  return true;
+  // Nothing written since the state was saved.
+  if (statSync(transcriptPath).mtimeMs <= saved) return true;
+  return !uncovered(turnEntries(readFileSync(transcriptPath, "utf8")), saved);
 }
 
 /** Idle past the cache lifetime minus the margin: the notice shows from here. */
@@ -53,12 +37,13 @@ const HARNESS_TAG = /^\s*<(task-notification|teammate-message|agent-message|cros
  * Whether a person typed the prompt. UserPromptSubmit also runs for /loop and scheduled wakeups,
  * background task reports and messages from other sessions; blocking those would lose them.
  * Without a `source` (older Claude Code), a prompt that starts with a harness tag counts as machine-sent.
- * In a T3 Code session (`entrypoint` t3-code), an "sdk" prompt without T3's tools prefix counts as typed.
+ * In a T3 Code session (inT3: CLAUDE_CODE_ENTRYPOINT t3-code or T3CODE_THREAD_ID set, the same
+ * rule the record key uses), an "sdk" prompt without T3's tools prefix counts as typed.
  */
-export function typedByUser(source: string | undefined, prompt: string, entrypoint?: string): boolean {
+export function typedByUser(source: string | undefined, prompt: string, env: Record<string, string | undefined> = {}): boolean {
   // T3 Code runs Claude through the Agent SDK, so a prompt typed in its composer arrives as "sdk".
   // Messages sent through T3's tools (other agents, scripts) carry the T3 prefix line and are not typed.
-  if (source === "sdk" && entrypoint === "t3-code") return !T3_PREFIX.test(prompt) && !HARNESS_TAG.test(prompt);
+  if (source === "sdk" && inT3(env)) return !T3_PREFIX.test(prompt) && !HARNESS_TAG.test(prompt);
   if (source !== undefined) return source === "user";
   return !HARNESS_TAG.test(prompt);
 }
@@ -77,6 +62,12 @@ export interface ColdPromptInput {
   /** A person typed the prompt (see typedByUser). */
   fromUser: boolean;
   prompt: string;
+  /**
+   * The session runs in a T3 Code thread. /clear typed in T3's composer starts a session with
+   * source "startup", which loads no recap yet (#12), so the hook never blocks there and the
+   * notice does not name /clear.
+   */
+  t3?: boolean;
 }
 
 export type ColdPrompt =
@@ -87,23 +78,25 @@ export type ColdPrompt =
 
 /**
  * None while warm; the notice from the margin before the cache lifetime ends. A block only when
- * blocking is on, a person typed the prompt, the cache has expired, the recap is current and
- * /clear would load it.
+ * blocking is on, a person typed the prompt, the cache has expired, the recap is current, /clear
+ * would load it, and the session is not in a T3 thread (see `t3`).
  */
 export function coldPrompt(i: ColdPromptInput): ColdPrompt {
   if (i.context < i.idleMin || !isCold(i.idleMinutes, i.ttlMinutes, i.marginMinutes)) return { action: "none" };
   const idle = `${Math.round(i.idleMinutes)} min idle`;
   const size = `${Math.round(i.context / 1000)}k tokens`;
   const text = stripT3Prefix(i.prompt);
+  const notice = (clear: boolean): ColdPrompt => ({
+    action: "notice",
+    message: `recap: the cache is cold (${idle}) and this session holds ${size}. This prompt re-caches all of it.${clear ? " /clear resumes from the recap instead." : ""}`,
+  });
+  if (i.t3) return notice(false);
   if (i.block && i.fromUser && text.trimStart().startsWith(MARKER)) {
     return { action: "marker", context: `The prompt starts with "${MARKER}". That is a marker for the recap hook, telling it to send the prompt to a cold cache. Ignore the marker.` };
   }
   const expired = i.idleMinutes > i.ttlMinutes;
-  if (!i.block || !i.fromUser || !expired || !i.recapCurrent || !i.paneReady) {
-    // Point at /clear only when it would load the recap here.
-    const clear = i.paneReady ? " /clear resumes from the recap instead." : "";
-    return { action: "notice", message: `recap: the cache is cold (${idle}) and this session holds ${size}. This prompt re-caches all of it.${clear}` };
-  }
+  // Point at /clear only when it would load the recap here.
+  if (!i.block || !i.fromUser || !expired || !i.recapCurrent || !i.paneReady) return notice(i.paneReady);
   return {
     action: "block",
     reason: `recap: prompt not sent. The cache is cold (${idle}) and this session holds ${size}, so this prompt would re-cache all of it. ` +

@@ -50,7 +50,7 @@ function setup({ idleMinutes = 120, ttlMinutes = 60, pane = "same", recordFile =
 function run(dir: string, input: Record<string, unknown>, block = true, place: Record<string, string> = PANE): unknown {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (v !== undefined && !/^(RECAP_|SKIM_HANDOFF_|HERDR_|T3_|T3CODE_|CLAUDE_CODE_ENTRYPOINT$)/.test(k)) env[k] = v;
+    if (v !== undefined && !/^(RECAP_|HERDR_|T3_|T3CODE_|CLAUDE_CODE_ENTRYPOINT$)/.test(k)) env[k] = v;
   }
   Object.assign(env, place, { RECAP_DIR: dir }, block ? { RECAP_BLOCK_COLD: "1" } : {});
   const p = Bun.spawnSync(["bun", BIN, "prompt"], { env, stdin: new TextEncoder().encode(JSON.stringify({ session_id: SESSION, ...input })) });

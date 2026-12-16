@@ -5,19 +5,9 @@ const PANE = 'recap-note'
 
 type Found = { path: string; summary: string; isLoaded: boolean; loadedAt?: number }
 
-// The data directory, in the same order as dataDir() in src/env.ts: RECAP_DIR, then the legacy
-// SKIM_HANDOFF_DIR (empty counts as unset), then ~/.cache/recap if it holds data (ledger.jsonl,
-// sessions/, panes/ or loaded/), else ~/.cache/skim-handoff if it exists, else ~/.cache/recap.
-// The old names are read for one release.
-const dataDir = async ($: any): Promise<string> => {
-  const explicit = (await $.env.get('RECAP_DIR')) || (await $.env.get('SKIM_HANDOFF_DIR'))
-  if (explicit) return explicit
-  const cache = `${await $.env.get('HOME')}/.cache`
-  for (const entry of ['ledger.jsonl', 'sessions', 'panes', 'loaded']) {
-    if (await $.fs.exists(`${cache}/recap/${entry}`)) return `${cache}/recap`
-  }
-  return (await $.fs.exists(`${cache}/skim-handoff`)) ? `${cache}/skim-handoff` : `${cache}/recap`
-}
+// The data directory, as dataDir() in src/env.ts: RECAP_DIR when set and non-empty, else ~/.cache/recap.
+const dataDir = async ($: any): Promise<string> =>
+  (await $.env.get('RECAP_DIR')) || `${await $.env.get('HOME')}/.cache/recap`
 
 // The recap this session started from after a clear, or else its own live recap.
 const find = async ($: any, dir?: string, sessionId?: string): Promise<Found | undefined> => {
@@ -40,7 +30,7 @@ const find = async ($: any, dir?: string, sessionId?: string): Promise<Found | u
 
 // RECAP_IDLE_MIN as the recap command reads it (src/run.ts): the line shows at or above it.
 const idleMin = async ($: any): Promise<number> => {
-  const v = Number((await $.env.get('RECAP_IDLE_MIN')) ?? (await $.env.get('SKIM_HANDOFF_IDLE_MIN')))
+  const v = Number(await $.env.get('RECAP_IDLE_MIN'))
   return Number.isFinite(v) && v > 0 ? v : 100_000
 }
 

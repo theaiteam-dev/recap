@@ -2,10 +2,9 @@
 // Sending anything to a thread starts a turn there, so the only message this module sends is
 // "/clear", which T3 passes to Claude Code as a local command (no model call).
 import { spawnSync } from "node:child_process";
-import { setting } from "./env.ts";
 
 /** RECAP_T3_BIN points the adapter at another binary (tests use a stub). */
-const bin = () => setting("T3_BIN") || "t3";
+const bin = () => process.env.RECAP_T3_BIN || "t3";
 
 function t3(args: string[], timeout = 10_000): { ok: boolean; out: string; timedOut: boolean } {
   try {

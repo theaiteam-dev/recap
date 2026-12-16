@@ -6,7 +6,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
-import { DIR, setting } from "./env.ts";
+import { DIR } from "./env.ts";
 import { inT3, recordKey, threadKey } from "./status.ts";
 
 export { DIR };
@@ -90,7 +90,7 @@ export function log(event: string, fields: Record<string, unknown>): void {
 
 /** Split arm by the root session id: "clear" or "control". Everything is "clear" unless RECAP_SPLIT=1. */
 export function arm(root: string, env: NodeJS.ProcessEnv = process.env): "clear" | "control" {
-  if (setting("SPLIT", env) !== "1") return "clear";
+  if (env.RECAP_SPLIT !== "1") return "clear";
   // The hash input keeps its old "handoff:" prefix on purpose: changing it would move
   // live chains of sessions from one arm to the other.
   return createHash("sha256").update(`handoff:${root}`).digest()[0]! % 2 === 0 ? "clear" : "control";

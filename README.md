@@ -133,22 +133,18 @@ After a clear it shows what the previous context was doing until the first promp
 | `RECAP_IDLE_DELAY_S` | unset | Test only. Fires the idle trigger this many seconds after the turn instead of 5 minutes before the cache expires. The size trigger keeps its delay. |
 | `RECAP_T3_BIN` | `t3` | Test only. The T3 Code CLI to run; the unit tests point it at a stub. |
 
-For one release, the old names from skim are still read: each `SKIM_HANDOFF_*` variable is used when its `RECAP_*` name is unset, and `~/.cache/skim-handoff` is used in place when no directory is set and `~/.cache/recap` holds no recap data. `~/.cache/recap` is chosen only when it contains `ledger.jsonl`, `sessions/`, `panes/` or `loaded/`; an empty `~/.cache/recap` does not win over an existing `~/.cache/skim-handoff`.
-
 ## Files and privacy
 
 Everything stays on your machine. Under the data directory: `sessions/` holds each session's recap and state, `panes/` maps herdr panes and T3 threads (`t3--<thread>`) to sessions, `loaded/` holds the recap a cleared session started from, and `ledger.jsonl` records every decision. Recaps contain your conversation text, so treat the directory like your transcripts.
 
 ### Ledger
 
-One JSON object per line, with `at` and `event`, in `ledger.jsonl` under the data directory: `RECAP_DIR` when set, else `~/.cache/recap`, or `~/.cache/skim-handoff` while that legacy directory is in use (see Settings). A `fire` line's `outcome` says what the trigger did: `cleared`, `notify only`, `user returned` (a turn started or ended after the trigger was scheduled, or a later session holds the pane or thread record, so it stood down; `cancelled: true` when the next Stop hook killed it while it slept), `input box not empty`, `worker thread`, `no run count`, and others. Ledgers written before v1 use two names for `user returned`: `superseded` and `turn in progress`. Count them together, for example:
+One JSON object per line, with `at` and `event`, in `ledger.jsonl` under the data directory: `RECAP_DIR` when set, else `~/.cache/recap`. A `fire` line's `outcome` says what the trigger did: `cleared`, `notify only`, `user returned` (a turn started or ended after the trigger was scheduled, or a later session holds the pane or thread record, so it stood down; `cancelled: true` when the next Stop hook killed it while it slept), `input box not empty`, `worker thread`, `no run count`, and others. Ledgers written before v1 use two names for `user returned`: `superseded` and `turn in progress`. Count them together, for example:
 
 ```sh
 jq -r 'select(.event=="fire") | .outcome | if .=="superseded" or .=="turn in progress" then "user returned" else . end' \
   "${RECAP_DIR:-$HOME/.cache/recap}/ledger.jsonl" | sort | uniq -c
 ```
-
-On a machine that still uses `~/.cache/skim-handoff`, give that path instead: `~/.cache/skim-handoff/ledger.jsonl`.
 
 In code, `outcomeName()` in `src/ledger.ts` does the same mapping.
 

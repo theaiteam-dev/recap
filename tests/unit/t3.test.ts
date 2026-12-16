@@ -516,7 +516,7 @@ test("the herdr trigger stands down when a later session of the chain holds the 
   const later = { sessionId: `later-${id}`, root: id, note: "", summary: "", at: new Date().toISOString(), reason: "clear", loadedFrom: id };
   writeFileSync(join(dir, "panes", "test--p1.json"), JSON.stringify(later));
   const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !/^(RECAP_|SKIM_HANDOFF_|HERDR_|T3_|T3CODE_|CLAUDE_CODE_ENTRYPOINT$)/.test(k)) env[k] = v;
+  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !/^(RECAP_|HERDR_|T3_|T3CODE_|CLAUDE_CODE_ENTRYPOINT$)/.test(k)) env[k] = v;
   Object.assign(env, {
     RECAP_DIR: dir, RECAP_AUTOCLEAR: "1", HERDR_SESSION: "test", HERDR_PANE_ID: "p1",
     HERDR_BIN_PATH: join(FIXTURES, "herdr-stub.ts"), HERDR_STUB_LOG: log, HERDR_STUB_SESSION: id,

@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { coldPrompt, recapCurrent, typedByUser } from "./cold.ts";
-import { DIR, setting } from "./env.ts";
+import { DIR } from "./env.ts";
 import { notify, paneAgent, paneBoxEmpty, sendClear } from "./herdr.ts";
 import { idleNotice, MARGIN_MIN, minutesLeft, plan, type Timer } from "./idle.ts";
 import { buildNote, repoState, summaryLine } from "./note.ts";
@@ -17,7 +17,7 @@ import {
 import { readThread, sendClear as sendThreadClear, threadStatus } from "./t3.ts";
 import { parseTranscript, pendingJobs, type Session } from "./transcript.ts";
 
-const num = (name: string, fallback: number) => { const v = Number(setting(name)); return Number.isFinite(v) && v > 0 ? v : fallback; };
+const num = (name: string, fallback: number) => { const v = Number(process.env[`RECAP_${name}`]); return Number.isFinite(v) && v > 0 ? v : fallback; };
 /** Context at which a session is cleared as soon as its turn ends. */
 const SIZE = num("SIZE", 200_000);
 /** Context above which an idle session is cleared before its cache expires. */
@@ -164,7 +164,7 @@ export async function stop(input: HookInput): Promise<void> {
   }
   // Only an armed T3 clear reads the thread (its run count, compared when the trigger fires); in
   // notify-only mode nothing calls t3. The read is capped so a slow t3 cannot hold up the end of the turn.
-  if (state.thread && setting("AUTOCLEAR") === "1") {
+  if (state.thread && process.env.RECAP_AUTOCLEAR === "1") {
     const r = readThread(state.thread, STOP_T3_TIMEOUT_MS);
     if (!r.status) {
       log("skip arm", { session: state.sessionId, thread: state.thread, why: r.timedOut ? "t3 thread show timed out" : "thread not readable" });
@@ -217,8 +217,8 @@ export async function fire(sessionId: string, seq: number, reason: string): Prom
   const say = (title: string, body: string) => notify(title, `${body}\n${what}\n${state.cwd}`);
 
   if (arm(state.root) === "control") return done("control arm, not cleared");
-  // Auto-clear is opt-in: only RECAP_AUTOCLEAR=1 (or the legacy SKIM_HANDOFF_AUTOCLEAR=1) clears.
-  if (setting("AUTOCLEAR") !== "1") {
+  // Auto-clear is opt-in: only RECAP_AUTOCLEAR=1 clears.
+  if (process.env.RECAP_AUTOCLEAR !== "1") {
     say("Recap ready", reason === "idle" ? idleNotice(state.lastCallAt, state.ttlMinutes, Date.now(), size) : `Session is at ${size}. /clear resumes from the recap.`);
     return done("notify only");
   }
@@ -259,7 +259,7 @@ async function fireThread(state: SessionState, reason: string, moved: () => bool
   const thread = state.thread!;
   if (arm(state.root) === "control") return done("control arm, not cleared", { thread });
   // The Stop hook already wrote the note for this turn; notify-only mode reads nothing more.
-  if (setting("AUTOCLEAR") !== "1") return done("notify only", { thread });
+  if (process.env.RECAP_AUTOCLEAR !== "1") return done("notify only", { thread });
   // Only the thread whose own hook scheduled this trigger can be cleared by it.
   if (thread !== process.env.T3CODE_THREAD_ID) return done("thread mismatch", { thread });
   const s = parseTranscript(state.transcript);
@@ -345,7 +345,7 @@ export function prompt(input: HookInput): void {
   const state = readSession(input.session_id);
   if (!state || !state.lastCallAt) return;
   const idleMinutes = (Date.now() - Date.parse(state.lastCallAt)) / 60_000;
-  const block = setting("BLOCK_COLD") === "1";
+  const block = process.env.RECAP_BLOCK_COLD === "1";
   const text = input.prompt ?? "";
   const fromUser = typedByUser(input.source, text, process.env);
   // In a T3 thread the hook never blocks and never names /clear (see coldPrompt's t3), so neither

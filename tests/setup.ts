@@ -9,7 +9,7 @@ import { join } from "node:path";
 // Drop every inherited setting first: a test run from an agent's shell must not pick up its
 // thread, pane, data directory or flags.
 for (const name of Object.keys(process.env)) {
-  if (/^(RECAP_|SKIM_HANDOFF_|HERDR_|T3CODE_)/.test(name) || name === "CLAUDE_CODE_ENTRYPOINT") delete process.env[name];
+  if (/^(RECAP_|HERDR_|T3CODE_)/.test(name) || name === "CLAUDE_CODE_ENTRYPOINT") delete process.env[name];
 }
 process.env.RECAP_DIR = mkdtempSync(join(tmpdir(), "recap-test-data-"));
 process.env.HERDR_BIN_PATH = "false";

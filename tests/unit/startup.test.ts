@@ -1,11 +1,12 @@
 import "../setup.ts"; // first: isolates the test from live data and real CLIs, from any directory
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { heldByLaterSession } from "../../src/previous.ts";
+import { t3State as stubState, type Run } from "../fixtures/t3-state.ts";
 import type { PaneState } from "../../src/state.ts";
 
 // #12: the cases where Claude Code starts a session in a T3 thread (or elsewhere) and loading the
@@ -17,6 +18,7 @@ import type { PaneState } from "../../src/state.ts";
 const BIN = join(import.meta.dir, "../../bin/recap.ts");
 const OLD = "aaaa1111-0000-4000-8000-000000000001";
 const NEW = "bbbb2222-0000-4000-8000-000000000002";
+const THIRD = "cccc3333-0000-4000-8000-000000000003";
 const THREAD = "mcp:recap-test-thread";
 const T3 = { CLAUDE_CODE_ENTRYPOINT: "t3-code", T3CODE_THREAD_ID: THREAD };
 const RECORD = "t3--mcp_recap-test-thread.json";
@@ -109,6 +111,7 @@ describe("startup in a T3 thread that must not load", () => {
 
   test("a CLI clear followed by startup: the second session does not load the recap again", () => {
     const dir = readyThread();
+    t3State(dir, [{ ordinal: 1, status: "running" }]);
     const first = hook(dir, "session-start", { session_id: NEW, source: "clear" }, T3);
     expect(first.hookSpecificOutput?.additionalContext).toContain("# Recap");
     const third = "dddd4444-0000-4000-8000-000000000004";
@@ -116,30 +119,8 @@ describe("startup in a T3 thread that must not load", () => {
   });
 });
 
-/**
- * A stub of T3's state database (~/.t3/userdata/statev2.sqlite, T3 0.1.16 schema, only the columns
- * the loader needs): the thread's runs and the message each run was sent for. The run that opened
- * the new session is the last one, status "starting".
- */
-type Run = { ordinal: number; status: string; fresh?: boolean; scheduledTaskId?: string };
-function t3State(home: string, runs: Run[], base = join(home, ".t3")): void {
-  mkdirSync(join(base, "userdata"), { recursive: true });
-  const file = join(base, "userdata", "statev2.sqlite");
-  rmSync(file, { force: true });
-  const db = new Database(file);
-  db.run("CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL, provider TEXT NOT NULL, provider_thread_id TEXT, status TEXT NOT NULL, requested_at TEXT NOT NULL, completed_at TEXT, payload_json TEXT NOT NULL, provider_instance_id TEXT)");
-  db.run("CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, node_id TEXT, role TEXT NOT NULL, streaming INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL, search_text TEXT)");
-  const at = new Date().toISOString();
-  for (const r of runs) {
-    const runId = `run:${r.ordinal}`;
-    const messageId = `message:${r.ordinal}`;
-    db.run("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, 'claudeAgent', NULL, ?, ?, NULL, ?, 'claudeAgent')",
-      [runId, THREAD, r.ordinal, r.status, at, JSON.stringify({ id: runId, threadId: THREAD, ordinal: r.ordinal, userMessageId: messageId, status: r.status, ...(r.fresh ? { freshContext: true } : {}) })]);
-    db.run("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, NULL, 'user', 0, ?, ?, ?, NULL)",
-      [messageId, THREAD, runId, at, at, JSON.stringify({ id: messageId, ...(r.scheduledTaskId ? { scheduledTaskId: r.scheduledTaskId } : {}) })]);
-  }
-  db.close();
-}
+/** The stub state DB for THREAD. T3 started every session these tests start (see own-session.test.ts for one it did not). */
+const t3State = (home: string, runs: Run[], base?: string) => stubState(home, THREAD, runs, [OLD, NEW, THIRD], base);
 
 describe("startup in a T3 thread whose new session already holds the earlier context (double load)", () => {
   // T3 0.1.16 opens these with a new session id (startup) and puts the thread's history inline in
@@ -200,7 +181,6 @@ describe("the first prompt of a new T3 session never loads", () => {
 
 // ---- The load: a fresh-context run in a T3 thread (composer /clear, Start fresh, freshContext send) ----
 
-const THIRD = "cccc3333-0000-4000-8000-000000000003";
 type Line = Record<string, unknown> & { event: string };
 const ledger = (dir: string): Line[] =>
   existsSync(join(dir, "ledger.jsonl")) ? readFileSync(join(dir, "ledger.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Line) : [];

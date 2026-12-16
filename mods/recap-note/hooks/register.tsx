@@ -1,8 +1,9 @@
 import type { Register } from 'claude-code'
+import { isTurnRunning, lastTurnEntryAt, readiness, type RecapState } from './status'
 
 const PANE = 'recap-note'
 
-type Found = { path: string; summary: string; isLoaded: boolean }
+type Found = { path: string; summary: string; isLoaded: boolean; loadedAt?: number }
 
 // The data directory, in the same order as dataDir() in src/env.ts: RECAP_DIR, then the legacy
 // SKIM_HANDOFF_DIR (empty counts as unset), then ~/.cache/recap if it holds data (ledger.jsonl,
@@ -19,28 +20,84 @@ const dataDir = async ($: any): Promise<string> => {
 }
 
 // The recap this session started from after a clear, or else its own live recap.
-const find = async ($: any): Promise<Found | undefined> => {
-  const dir = await dataDir($)
-  const id = await $.session.id()
+const find = async ($: any, dir?: string, sessionId?: string): Promise<Found | undefined> => {
+  dir ??= await dataDir($)
+  const id = sessionId ?? await $.session.id()
   const loaded = `${dir}/loaded/${id}`
   if (await $.fs.exists(`${loaded}.md`)) {
     let summary = ''
-    try { summary = JSON.parse(await $.fs.read(`${loaded}.json`)).summary ?? '' } catch { /* no summary */ }
-    return { path: `${loaded}.md`, summary, isLoaded: true }
+    let loadedAt: number | undefined
+    try {
+      const l = JSON.parse(await $.fs.read(`${loaded}.json`))
+      summary = l.summary ?? ''
+      loadedAt = Date.parse(l.at)
+    } catch { /* no summary */ }
+    return { path: `${loaded}.md`, summary, isLoaded: true, loadedAt }
   }
   const live = `${dir}/sessions/${id}.md`
   return (await $.fs.exists(live)) ? { path: live, summary: '', isLoaded: false } : undefined
 }
 
-// The status entry shows only between a clear and the first prompt after it.
-const showStatus = async ($: any) => {
-  const note = await find($)
-  if (!note?.isLoaded || (await $.session.turns()) > 0) return $.ui.status(undefined)
-  $.ui.status(`cleared · was: ${note.summary.slice(0, 70) || 'see the recap'} · /note`)
+// RECAP_IDLE_MIN as the recap command reads it (src/run.ts): the line shows at or above it.
+const idleMin = async ($: any): Promise<number> => {
+  const v = Number((await $.env.get('RECAP_IDLE_MIN')) ?? (await $.env.get('SKIM_HANDOFF_IDLE_MIN')))
+  return Number.isFinite(v) && v > 0 ? v : 100_000
 }
 
-// The SessionStart hook writes the recap a moment after the session starts, so look again.
+// The tail of the transcript is enough to find the last turn entry.
+const TAIL = 256 * 1024
+const lastEntryAt = async ($: any, path: string): Promise<number | undefined> => {
+  if (!path) return undefined
+  try {
+    const { size } = await $.fs.stat(path)
+    const offset = Math.max(0, size - TAIL)
+    return lastTurnEntryAt(await $.fs.read(path, { offset, length: size - offset }))
+  } catch { return undefined }
+}
+
+// One line under the prompt: between a clear and the first prompt after it, what the previous
+// context was doing; otherwise, once context reaches the idle minimum, whether the recap is ready.
+// Runs from timers, so it never throws: on any error the line is cleared.
+const showStatus = async ($: any) => {
+  try {
+    const [dir, id] = await Promise.all([dataDir($), $.session.id()])
+    const note = await find($, dir, id)
+    const [usage, info, now, min] = await Promise.all([$.session.usage(), $.session.info(), $.clock.now(), idleMin($)])
+    const transcript: string = info.transcriptPath ?? ''
+    // $.session.turns() counts the /clear itself, so "no prompt yet" is: no turn entry since the load.
+    if (note?.isLoaded) {
+      const last = await lastEntryAt($, transcript)
+      if (last === undefined || !(last > (note.loadedAt ?? 0))) {
+        return $.ui.status(`cleared · was: ${note.summary.slice(0, 70) || 'see the recap'} · /note`)
+      }
+    }
+    let state: RecapState | null = null
+    try { state = JSON.parse(await $.fs.read(`${dir}/sessions/${id}.json`)) } catch { /* none yet */ }
+    const context: number | undefined = usage.context?.tokens
+    // Under the idle minimum there is no line, so the transcript is not read.
+    if ((context ?? state?.context ?? 0) < min) return $.ui.status(undefined)
+    const status = readiness({
+      state,
+      context,
+      lastEntryAt: await lastEntryAt($, transcript),
+      busy: isTurnRunning(info.state?.status),
+      cacheExpiresAt: usage.promptCache?.expiresAt,
+      now,
+      idleMin: min,
+    })
+    $.ui.status(status?.line)
+  } catch {
+    try { $.ui.status(undefined) } catch { /* nothing more to do */ }
+  }
+}
+
+// The cache countdown moves each minute. Started from the first event that calls watch(), and again
+// after a hot reload, which stops the old copy's timers.
+let ticking = false
+
+// The Stop and SessionStart hooks write their files a moment after the event, so look again.
 const watch = ($: any) => {
+  if (!ticking) { ticking = true; $.clock.every(60_000, () => void showStatus($)) }
   void showStatus($)
   for (const ms of [1500, 4000, 9000]) $.clock.after(ms, () => void showStatus($))
 }
@@ -58,8 +115,9 @@ export const register: Register = on => {
     return ran
   })
 
-  on('prompt.submit', async ($, e, next) => {
-    $.ui.status(undefined)
+  // A turn starts or ends: the recap is written when it ends.
+  on('session.state', async ($, e, next) => {
+    watch($)
     return next(e)
   })
 

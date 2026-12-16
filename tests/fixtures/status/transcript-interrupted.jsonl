@@ -1,0 +1,5 @@
+{"type":"user","timestamp":"2026-12-16T14:00:00.000Z","isSidechain":false,"message":{"role":"user","content":"fix the status line"},"promptSource":"typed"}
+{"type":"assistant","timestamp":"2026-12-16T14:01:50.000Z","isSidechain":false,"message":{"role":"assistant","id":"m2026-12-16T14:01:50.000Z","content":[{"type":"text","text":"done"}]}}
+{"type":"user","timestamp":"2026-12-16T14:10:00.000Z","isSidechain":false,"message":{"role":"user","content":"now add tests"},"promptSource":"typed"}
+{"type":"assistant","timestamp":"2026-12-16T14:10:20.000Z","isSidechain":false,"message":{"role":"assistant","id":"m2026-12-16T14:10:20.000Z","content":[{"type":"text","text":"Starting"}]}}
+{"type":"user","timestamp":"2026-12-16T14:10:30.000Z","isSidechain":false,"message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}

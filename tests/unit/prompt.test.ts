@@ -19,7 +19,7 @@ const THREAD = { CLAUDE_CODE_ENTRYPOINT: "t3-code", T3CODE_THREAD_ID: "mcp:recap
 const THREAD_FILE = "t3--mcp_recap-prompt-thread.json";
 const TOOLS_LINE = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]";
 
-interface Setup { idleMinutes?: number; ttlMinutes?: number; pane?: "same" | "other" | "consumed" | "none"; recordFile?: string }
+interface Setup { idleMinutes?: number; ttlMinutes?: number; pane?: "same" | "other" | "consumed" | "loaded" | "none"; recordFile?: string }
 
 /** A data directory with a session idle for `idleMinutes`, its recap, its transcript and (optionally) its pane record. */
 function setup({ idleMinutes = 120, ttlMinutes = 60, pane = "same", recordFile = PANE_FILE }: Setup = {}): string {
@@ -39,8 +39,9 @@ function setup({ idleMinutes = 120, ttlMinutes = 60, pane = "same", recordFile =
   }));
   if (pane !== "none") {
     writeFileSync(join(dir, "panes", recordFile), JSON.stringify({
-      sessionId: pane === "other" ? "s-other" : SESSION, root: SESSION, note, summary: "", at: lastCallAt, reason: "manual",
-      ...(pane === "consumed" ? { consumed: true } : {}),
+      sessionId: pane === "other" ? "s-other" : SESSION, root: SESSION, note: pane === "loaded" ? "" : note, summary: "", at: lastCallAt,
+      reason: pane === "loaded" ? "clear" : "manual",
+      ...(pane === "consumed" ? { consumed: true } : {}), ...(pane === "loaded" ? { loadedFrom: "s-old" } : {}),
     }));
   }
   return dir;
@@ -93,6 +94,17 @@ test("without a pane record /clear would load, the prompt gets the notice", () =
   expect(run(setup({ pane: "none" }), { source: "user", prompt: "fix it" })).toEqual(NOTICE);
   expect(run(setup({ pane: "other" }), { source: "user", prompt: "fix it" })).toEqual(NOTICE);
   expect(run(setup({ pane: "consumed" }), { source: "user", prompt: "fix it" })).toEqual(NOTICE);
+});
+
+test("the record the loader wrote for this session after a clear (no recap of its own yet) does not count", () => {
+  // sessionStart writes { sessionId: <new>, note: "", loadedFrom: <old> }: a /clear now would say "already loaded once".
+  expect(run(setup({ pane: "loaded" }), { source: "user", prompt: "fix it" })).toEqual(NOTICE);
+});
+
+test("a record older than 24 hours does not count: /clear would refuse it as too old", () => {
+  const out = run(setup({ idleMinutes: 25 * 60 }), { source: "user", prompt: "fix it" }) as { systemMessage?: string; decision?: string };
+  expect(out.decision).toBeUndefined();
+  expect(out.systemMessage).toContain("cache is cold");
 });
 
 test("a 1-hour cache in its last 5 minutes gets the notice, not a block", () => {

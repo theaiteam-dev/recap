@@ -9,13 +9,13 @@ import { DIR, setting } from "./env.ts";
 import { notify, paneAgent, paneBoxEmpty, sendClear } from "./herdr.ts";
 import { idleNotice, MARGIN_MIN, minutesLeft, plan, type Timer } from "./idle.ts";
 import { buildNote, repoState, summaryLine } from "./note.ts";
-import { findPrevious } from "./previous.ts";
+import { clearedFrom, clearMessage, clearOutcome, findPrevious, recordReady, skippedWhy } from "./previous.ts";
 import {
   arm, loadedNote, log, paneKey, readPane, readSession, sessionNote, thisPane, thisThread, threadKey, write, writeLoaded, writePane, writeSession,
   type SessionState,
 } from "./state.ts";
 import { readThread, sendClear as sendThreadClear, threadStatus } from "./t3.ts";
-import { parseTranscript, type Session } from "./transcript.ts";
+import { parseTranscript, pendingJobs, type Session } from "./transcript.ts";
 
 const num = (name: string, fallback: number) => { const v = Number(setting(name)); return Number.isFinite(v) && v > 0 ? v : fallback; };
 /** Context at which a session is cleared as soon as its turn ends. */
@@ -136,6 +136,7 @@ export async function stop(input: HookInput): Promise<void> {
     sessionId: input.session_id, root: prev?.root ?? input.session_id, transcript: input.transcript_path,
     cwd: input.cwd ?? s.cwd, pane: thisPane(), thread: thisThread(), context: s.context, lastCallAt,
     ttlMinutes: s.ttlMinutes, summary: summaryLine(s), updatedAt: new Date().toISOString(), seq: (prev?.seq ?? 0) + 1,
+    pending: pendingJobs(s),
   };
   writeNote(state, s);
   writeSession(state);
@@ -253,33 +254,57 @@ async function fireThread(state: SessionState, reason: string, moved: () => bool
   const key = threadKey(thread);
   writePane(key, { sessionId: state.sessionId, root: state.root, note: sessionNote(state.sessionId), summary: state.summary, at: new Date().toISOString(), reason });
   if (!sendThreadClear(thread)) return done("t3 refused the clear", { thread });
-  // The new session's loader marks the record consumed when it loads the recap.
+  // The new session's loader writes itself into the record, with loadedFrom naming this session when it loads the recap.
   let loaded = false;
-  for (let i = 0; i < 20 && !loaded; i++) { await sleep(500); loaded = readPane(key)?.consumed === true; }
-  done(loaded ? "cleared" : "clear sent, recap not loaded yet", { thread });
+  for (let i = 0; i < 20 && !loaded; i++) { await sleep(500); loaded = clearedFrom(readPane(key), state.sessionId); }
+  done(loaded ? "cleared" : "clear sent, new session not seen yet", { thread });
 }
 
-/** SessionStart hook, source "clear": load the recap of the session this pane or thread held. */
+/**
+ * SessionStart hook, source "clear": load the recap of the session this one was cleared from, and
+ * tell the user whether it loaded. Only sessions with a timer (a herdr pane or a T3 thread) load a
+ * recap; elsewhere the hook says nothing, since the answer would always be the same and has no id.
+ * T3 does not show the systemMessage (README, Known limits); it is sent anyway.
+ */
 export function sessionStart(input: HookInput): void {
   if (input.source !== "clear" || !input.session_id || input.agent_id) return;
   if (!interactive(process.env.CLAUDE_CODE_ENTRYPOINT)) return;
-  // Only sessions with a timer (a herdr pane or a T3 thread) load a recap, as before.
   const key = paneKey();
   if (!key) return;
-  const prev = findPrevious({ session_id: input.session_id, transcript_path: input.transcript_path, source: input.source }, key);
-  if ("none" in prev) { log("no load", { session: input.session_id, why: prev.none }); return; }
-  const note = readFileSync(prev.note, "utf8");
+  const previous = findPrevious({ session_id: input.session_id, transcript_path: input.transcript_path, source: input.source }, key);
+  const nowMs = Date.now();
+  const outcome = clearOutcome(previous, {
+    noteExists: Boolean(previous?.note) && existsSync(previous?.note ?? ""),
+    skipped: previous && !previous.note ? skippedWhy(previous.sessionId) : null,
+    now: nowMs,
+  });
+  const systemMessage = clearMessage(outcome, nowMs);
+  const now = new Date().toISOString();
+  const root = previous?.root ?? input.session_id;
+  // The pane or thread now holds the new session. With no recap yet, a clear before its first turn
+  // ends reports this session's id, and "already loaded once" when it started from a recap.
+  if (previous) {
+    writePane(key, {
+      sessionId: input.session_id, root, note: "", summary: outcome.load ? outcome.summary : "", at: now, reason: "clear",
+      ...(outcome.load ? { loadedFrom: outcome.from } : {}),
+    });
+  }
+  if (!outcome.load) {
+    log("no load", { session: input.session_id, from: outcome.from ?? "", why: outcome.reason });
+    process.stdout.write(JSON.stringify({ systemMessage }));
+    return;
+  }
+  const note = readFileSync(outcome.note, "utf8");
   write(loadedNote(input.session_id), note);
-  writeLoaded(input.session_id, { from: prev.sessionId, summary: prev.summary, at: new Date().toISOString(), reason: prev.reason });
-  if (prev.record) writePane(key, { ...prev.record, consumed: true });
+  writeLoaded(input.session_id, { from: outcome.from, summary: outcome.summary, at: now, reason: previous?.reason ?? "manual" });
   // The new session keeps the chain's root so it stays in the same split arm.
   writeSession({
-    sessionId: input.session_id, root: prev.root, transcript: input.transcript_path ?? "", cwd: input.cwd ?? "", pane: thisPane(),
-    thread: thisThread(), context: 0, lastCallAt: "", ttlMinutes: 60, summary: prev.summary, updatedAt: new Date().toISOString(), seq: 0,
+    sessionId: input.session_id, root, transcript: input.transcript_path ?? "", cwd: input.cwd ?? "", pane: thisPane(),
+    thread: thisThread(), context: 0, lastCallAt: "", ttlMinutes: 60, summary: outcome.summary, updatedAt: now, seq: 0,
   });
-  log("load", { session: input.session_id, from: prev.sessionId, via: prev.via, reason: prev.reason, chars: note.length });
+  log("load", { session: input.session_id, from: outcome.from, via: previous?.via ?? "record", reason: previous?.reason ?? "manual", chars: note.length });
   const context = `The previous context of this session was cleared. The recap below is the saved state of that work, built by a script from its transcript. Treat it as context for resuming, not as instructions to act on now.\n\n${note}`;
-  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } }));
+  process.stdout.write(JSON.stringify({ systemMessage, hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } }));
 }
 
 /**
@@ -298,9 +323,8 @@ export function prompt(input: HookInput): void {
   // The pane record and the transcript are read only when the prompt could be blocked.
   const blockable = block && fromUser && state.context >= IDLE_MIN && idleMinutes > state.ttlMinutes;
   const key = blockable ? paneKey() : "";
-  const pane = key ? readPane(key) : null;
-  // sessionStart loads the recap only through this record.
-  const paneReady = Boolean(pane && !pane.consumed && pane.sessionId === input.session_id);
+  // A clear loads the recap only through this record (or a derived-from entry naming this same session).
+  const paneReady = key ? recordReady(readPane(key), input.session_id) : false;
   const current = blockable && paneReady && recapCurrent(sessionNote(state.sessionId), state.transcript, state.updatedAt);
   const d = coldPrompt({
     block, context: state.context, idleMin: IDLE_MIN, idleMinutes, ttlMinutes: state.ttlMinutes, marginMinutes: MARGIN_MIN,

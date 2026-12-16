@@ -72,7 +72,7 @@ export interface ColdPromptInput {
   ttlMinutes: number;
   marginMinutes: number;
   recapCurrent: boolean;
-  /** The pane record names this session and is not consumed, so /clear loads its recap. */
+  /** The pane or thread record names this session with a recap /clear would load (see recordReady in previous.ts). */
   paneReady: boolean;
   /** A person typed the prompt (see typedByUser). */
   fromUser: boolean;

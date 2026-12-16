@@ -30,12 +30,18 @@ export interface SessionState {
   updatedAt: string;
   /** Rises every Stop; a scheduled trigger only fires for the turn that scheduled it. */
   seq: number;
+  /** Background jobs started and not reported back when the recap was written. */
+  pending?: number;
 }
 
 /** A scheduled trigger: the detached `sh -c "sleep ...; exec bun recap.ts fire ..."` process. */
 export interface Trigger { pid: number; seq: number; reason: string }
 
-export interface PaneState { sessionId: string; root: string; note: string; summary: string; at: string; reason: string; consumed?: boolean }
+export interface PaneState {
+  sessionId: string; root: string; note: string; summary: string; at: string; reason: string; consumed?: boolean;
+  /** Set on the record of a session that started from a recap: the session that recap came from. */
+  loadedFrom?: string;
+}
 export interface Loaded { from: string; summary: string; at: string; reason: string }
 
 export const sessionNote = (id: string) => join(DIR, "sessions", `${id}.md`);

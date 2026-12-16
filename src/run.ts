@@ -6,6 +6,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { DIR, setting } from "./env.ts";
 import { notify, paneAgent, paneBoxEmpty, sendClear } from "./herdr.ts";
+import { idleNotice, MARGIN_MIN, plan } from "./idle.ts";
 import { buildNote, repoState, summaryLine } from "./note.ts";
 import {
   arm, loadedNote, log, paneKey, readPane, readSession, sessionNote, write, writeLoaded, writePane, writeSession,
@@ -18,8 +19,6 @@ const num = (name: string, fallback: number) => { const v = Number(setting(name)
 const SIZE = num("SIZE", 200_000);
 /** Context above which an idle session is cleared before its cache expires. */
 const IDLE_MIN = num("IDLE_MIN", 100_000);
-/** Minutes before the cache lifetime ends at which the cache is treated as cold. */
-const MARGIN_MIN = 5;
 const BIN = fileURLToPath(new URL("../bin/recap.ts", import.meta.url));
 
 interface HookInput { session_id?: string; transcript_path?: string; cwd?: string; source?: string; agent_id?: string; prompt?: string }
@@ -79,22 +78,26 @@ export async function stop(input: HookInput): Promise<void> {
   if (key) writePane(key, { sessionId: state.sessionId, root: state.root, note: sessionNote(state.sessionId), summary: state.summary, at: state.updatedAt, reason: "manual" });
   log("stop", { session: state.sessionId, context: state.context, pane: state.pane, arm: arm(state.root) });
   if (!state.pane) return;
-  if (state.context >= SIZE) schedule(state, "size", 5);
-  else if (state.context >= IDLE_MIN && state.ttlMinutes >= 60 && state.lastCallAt) {
-    const due = Date.parse(state.lastCallAt) + (state.ttlMinutes - MARGIN_MIN) * 60_000;
-    schedule(state, "idle", (due - Date.now()) / 1000);
-  }
+  const next = plan({ context: state.context, lastCallAt: state.lastCallAt, ttlMinutes: state.ttlMinutes, now: Date.now(), size: SIZE, idleMin: IDLE_MIN });
+  if (next.timer) schedule(state, next.timer.reason, next.timer.delaySeconds);
+  // replied false: the hook gave up waiting for this turn's reply, so lastCallAt may be a turn old.
+  else if (next.skip) log("skip idle", { session: state.sessionId, why: next.skip, lastCallAt: state.lastCallAt, context: state.context, replied: replied(s) });
 }
 
-/** The scheduled trigger. Clears the pane if the session is still where the Stop hook left it. */
+/**
+ * The scheduled trigger. Clears the pane if the session is still where the Stop hook left it
+ * and RECAP_AUTOCLEAR=1; otherwise it notifies. Outcome "user returned": a later turn started
+ * or ended before the trigger fired (older ledgers say "superseded" or "turn in progress").
+ */
 export async function fire(sessionId: string, seq: number, reason: string): Promise<void> {
   const state = readSession(sessionId);
   const done = (outcome: string, extra: Record<string, unknown> = {}) => log("fire", { session: sessionId, reason, outcome, context: state?.context, ...extra });
-  if (!state || state.seq !== seq) return done("superseded");
+  if (!state) return done("no session state");
+  if (state.seq !== seq) return done("user returned");
   if (!state.pane || !existsSync(state.transcript)) return done("no pane or transcript");
   // A turn in progress has written to the transcript since the Stop hook ran.
   const moved = () => readSession(sessionId)?.seq !== seq || statSync(state.transcript).mtimeMs > Date.parse(state.updatedAt) + 2000;
-  if (moved()) return done("turn in progress");
+  if (moved()) return done("user returned");
 
   let agent = paneAgent(state.pane);
   for (let i = 0; i < 12 && agent?.status === "working"; i++) { await sleep(5000); agent = paneAgent(state.pane); }
@@ -104,13 +107,13 @@ export async function fire(sessionId: string, seq: number, reason: string): Prom
   let waited = 0;
   while (reason === "size" && agent?.focused && Date.now() < due) {
     await sleep(20_000); waited += 20;
-    if (moved()) return done("turn in progress", { waitedSeconds: waited });
+    if (moved()) return done("user returned", { waitedSeconds: waited });
     agent = paneAgent(state.pane);
   }
   if (!agent) return done("pane not found");
   if (agent.sessionId !== sessionId) return done("pane holds another session", { paneSession: agent.sessionId });
   if (agent.status !== "idle" && agent.status !== "done") return done(`pane ${agent.status}`);
-  if (moved()) return done("turn in progress");
+  if (moved()) return done("user returned");
 
   const s = parseTranscript(state.transcript);
   writeNote(state, s);
@@ -120,8 +123,9 @@ export async function fire(sessionId: string, seq: number, reason: string): Prom
   const say = (title: string, body: string) => notify(title, `${body}\n${what}\n${state.cwd}`);
 
   if (arm(state.root) === "control") return done("control arm, not cleared");
+  // Auto-clear is opt-in: only RECAP_AUTOCLEAR=1 (or the legacy SKIM_HANDOFF_AUTOCLEAR=1) clears.
   if (setting("AUTOCLEAR") !== "1") {
-    say("Recap ready", reason === "idle" ? `Cache expires in ${MARGIN_MIN} min at ${size}. /clear resumes from the recap.` : `Session is at ${size}. /clear resumes from the recap.`);
+    say("Recap ready", reason === "idle" ? idleNotice(state.lastCallAt, state.ttlMinutes, Date.now(), size) : `Session is at ${size}. /clear resumes from the recap.`);
     return done("notify only");
   }
   if (s.started.length) {

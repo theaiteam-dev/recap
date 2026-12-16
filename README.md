@@ -149,6 +149,10 @@ bun bin/recap.ts note <transcript.jsonl>   # print the recap for any transcript
 - A manual `/clear` loads whatever recap exists. If the last turn was interrupted, the recap is one turn behind, and if there is none the new session starts empty without saying so.
 - A headless `claude -p` run inside a pane reports its own session id to herdr, which blocks the clear until the pane reports again.
 - A session that ever started a teammate is never cleared automatically.
+- T3 threads that are subagents, delegated, or created by an agent (`createdBy: "agent"`, which includes threads launched through T3's MCP tools) are never cleared automatically.
+- The T3 trigger does not check that the thread still holds the session that scheduled it. After a T3 "Start fresh" with no new turn, an armed trigger would clear the fresh session and load the old recap into it. The run-count and transcript checks cover every case that includes a turn.
+- A prompt that arrives between the T3 trigger's status check and its `/clear` makes T3 queue the clear after that turn.
+- Thread ids are turned into file names by replacing characters outside `A-Za-z0-9_.-`, so two ids that differ only in those characters share a record. Real ids are about 75 characters and do not collide in practice.
 
 ## Development
 

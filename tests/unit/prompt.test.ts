@@ -1,0 +1,103 @@
+// Runs the real UserPromptSubmit hook (bin/recap.ts prompt) against a scratch data directory
+// and checks the JSON it prints.
+import { afterAll, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const BIN = fileURLToPath(new URL("../../bin/recap.ts", import.meta.url));
+const dirs: string[] = [];
+afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
+
+const SESSION = "s-cold";
+const PANE = { HERDR_SESSION: "test", HERDR_PANE_ID: "p1" };
+const PANE_FILE = "test--p1.json";
+
+interface Setup { idleMinutes?: number; ttlMinutes?: number; pane?: "same" | "other" | "consumed" | "none" }
+
+/** A data directory with a session idle for `idleMinutes`, its recap, its transcript and (optionally) its pane record. */
+function setup({ idleMinutes = 120, ttlMinutes = 60, pane = "same" }: Setup = {}): string {
+  const dir = mkdtempSync(join(tmpdir(), "recap-prompt-"));
+  dirs.push(dir);
+  mkdirSync(join(dir, "sessions"), { recursive: true });
+  mkdirSync(join(dir, "panes"), { recursive: true });
+  const lastCallAt = new Date(Date.now() - idleMinutes * 60_000).toISOString();
+  const transcript = join(dir, "t.jsonl");
+  writeFileSync(transcript, JSON.stringify({ type: "assistant", timestamp: lastCallAt, message: { content: [] } }));
+  const t = new Date(lastCallAt); utimesSync(transcript, t, t);
+  const note = join(dir, "sessions", `${SESSION}.md`);
+  writeFileSync(note, "recap");
+  writeFileSync(join(dir, "sessions", `${SESSION}.json`), JSON.stringify({
+    sessionId: SESSION, root: SESSION, transcript, cwd: dir, pane: "p1", context: 150_000, lastCallAt, ttlMinutes,
+    summary: "", updatedAt: lastCallAt, seq: 1,
+  }));
+  if (pane !== "none") {
+    writeFileSync(join(dir, "panes", PANE_FILE), JSON.stringify({
+      sessionId: pane === "other" ? "s-other" : SESSION, root: SESSION, note, summary: "", at: lastCallAt, reason: "manual",
+      ...(pane === "consumed" ? { consumed: true } : {}),
+    }));
+  }
+  return dir;
+}
+
+function run(dir: string, input: Record<string, unknown>, block = true): unknown {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined && !/^(RECAP_|SKIM_HANDOFF_|HERDR_|T3_|T3CODE_|CLAUDE_CODE_ENTRYPOINT$)/.test(k)) env[k] = v;
+  }
+  Object.assign(env, PANE, { RECAP_DIR: dir }, block ? { RECAP_BLOCK_COLD: "1" } : {});
+  const p = Bun.spawnSync(["bun", BIN, "prompt"], { env, stdin: new TextEncoder().encode(JSON.stringify({ session_id: SESSION, ...input })) });
+  const out = p.stdout.toString();
+  return out ? JSON.parse(out) : null;
+}
+
+const NOTICE = { systemMessage: "recap: the cache is cold (120 min idle) and this session holds 150k tokens. This prompt re-caches all of it. /clear resumes from the recap instead." };
+
+test("a typed prompt to an expired cache with a current recap and pane record is blocked", () => {
+  const out = run(setup(), { source: "user", prompt: "fix the login bug" }) as { decision: string; reason: string; hookSpecificOutput: unknown };
+  expect(out.decision).toBe("block");
+  expect(out.reason).toContain("/clear");
+  expect(out.reason.endsWith("Your prompt:\nfix the login bug")).toBe(true);
+  expect(out.hookSpecificOutput).toEqual({ hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true });
+});
+
+test("a prompt with the marker goes through with a note to the model", () => {
+  const out = run(setup(), { source: "user", prompt: "++ fix it" }) as { hookSpecificOutput: { hookEventName: string; additionalContext: string } };
+  expect(Object.keys(out)).toEqual(["hookSpecificOutput"]);
+  expect(out.hookSpecificOutput.hookEventName).toBe("UserPromptSubmit");
+  expect(out.hookSpecificOutput.additionalContext).toContain("Ignore the marker");
+});
+
+test("with the setting off, the prompt gets the old notice", () => {
+  expect(run(setup(), { source: "user", prompt: "fix it" }, false)).toEqual(NOTICE);
+});
+
+test("machine-sent prompts get the notice, not a block", () => {
+  for (const source of ["system", "loop_wakeup", "schedule_wakeup", "sdk"]) {
+    expect(run(setup(), { source, prompt: "check the deploy" })).toEqual(NOTICE);
+  }
+  expect(run(setup(), { prompt: "<task-notification>\n<task-id>a</task-id>\n</task-notification>" })).toEqual(NOTICE);
+});
+
+test("a prompt with no source and no harness tag is blocked", () => {
+  expect((run(setup(), { prompt: "fix it" }) as { decision?: string }).decision).toBe("block");
+});
+
+test("without a pane record /clear would load, the prompt gets the notice", () => {
+  expect(run(setup({ pane: "none" }), { source: "user", prompt: "fix it" })).toEqual(NOTICE);
+  expect(run(setup({ pane: "other" }), { source: "user", prompt: "fix it" })).toEqual(NOTICE);
+  expect(run(setup({ pane: "consumed" }), { source: "user", prompt: "fix it" })).toEqual(NOTICE);
+});
+
+test("a 1-hour cache in its last 5 minutes gets the notice, not a block", () => {
+  const out = run(setup({ idleMinutes: 57 }), { source: "user", prompt: "fix it" }) as { systemMessage?: string; decision?: string };
+  expect(out.decision).toBeUndefined();
+  expect(out.systemMessage).toContain("57 min idle");
+});
+
+test("a 5-minute cache is not blocked seconds after the reply, and is blocked once expired", () => {
+  const early = run(setup({ idleMinutes: 0.2, ttlMinutes: 5 }), { source: "user", prompt: "fix it" }) as { decision?: string } | null;
+  expect(early?.decision).toBeUndefined();
+  expect((run(setup({ idleMinutes: 6, ttlMinutes: 5 }), { source: "user", prompt: "fix it" }) as { decision?: string }).decision).toBe("block");
+});

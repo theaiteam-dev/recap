@@ -1,3 +1,4 @@
+import "../setup.ts"; // first: isolates the test from live data and real CLIs, from any directory
 import { expect, test } from "bun:test";
 import { idleNotice, minutesLeft, plan } from "../../src/idle.ts";
 import { outcomeName } from "../../src/ledger.ts";

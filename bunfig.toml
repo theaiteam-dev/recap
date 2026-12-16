@@ -1,0 +1,3 @@
+[test]
+# Pins a scratch RECAP_DIR and stubs the herdr and t3 CLIs before any module reads them.
+preload = ["./tests/setup.ts"]

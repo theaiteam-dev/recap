@@ -6,7 +6,7 @@ Recap is a set of Claude Code hooks. After every turn it writes a short recap of
 
 Why: when a long session sits idle past the cache lifetime, the next prompt pays to cache the whole context again. Clearing costs nothing until the next prompt, and the recap is a few thousand tokens.
 
-Status: early. It runs on Linux with [herdr](https://herdr.dev) panes. T3 Code, Codex and Antigravity support is planned.
+Status: early. It runs on Linux with [herdr](https://herdr.dev) panes and [T3 Code](https://t3.codes) threads (tested on T3 0.1.16). Codex and Antigravity support is planned.
 
 ## Goals
 
@@ -37,17 +37,34 @@ In a replay of 39 sessions cut at 200k tokens, a blind judge scored continuation
 | Hook | What it does |
 |---|---|
 | `Stop` | Rewrites the recap for the session (about 40 ms on a 3.9 MB transcript). Schedules a size or idle trigger. |
-| `SessionStart` (matcher `clear`) | Loads the recap saved for this pane into the new session, once. |
+| `SessionStart` (matcher `clear`) | Loads the recap saved for this pane or T3 thread into the new session, once. |
 | `UserPromptSubmit` | Tells you when a prompt will re-cache a large context whose cache has gone cold. With `RECAP_BLOCK_COLD=1`, blocks a typed prompt to an expired cache instead, when `/clear` would load a current recap (see below). |
 
-Triggers, inside herdr panes only:
+Triggers. The Stop hook schedules one per turn, as a detached process that sleeps until it is due. A new turn in the same session kills the previous turn's trigger if it is still sleeping (the ledger logs it as `user returned` with `cancelled: true`), and a trigger that wakes after a newer turn stands down.
 
-- **Size:** context at or above 200k tokens. Waits until the turn is over and the pane is not focused, then clears.
-- **Idle:** context between 100k and 200k on the 1-hour cache. Clears 5 minutes before the cache expires. If that time has already passed when the turn ends, no trigger is scheduled and the ledger logs `skip idle` with the reason; the `UserPromptSubmit` notice covers a cold cache.
+- **Size:** context at or above `RECAP_SIZE` (200k tokens).
+  - herdr pane: fires 5 seconds after the turn, then waits while the pane is focused, so a reply being read is not cleared. It stops waiting 5 minutes before the cache expires.
+  - T3 thread: fires `RECAP_T3_SIZE_DELAY_MIN` minutes (10) after the turn. T3 reports no focus, so the delay is what leaves time to read the reply. It stands down if any turn ran in the thread since.
+- **Idle:** context between `RECAP_IDLE_MIN` (100k) and `RECAP_SIZE` on the 1-hour cache. Fires 5 minutes before the cache expires, in herdr and T3 alike. If that time has already passed when the turn ends, no trigger is scheduled and the ledger logs `skip idle` with the reason; the `UserPromptSubmit` notice covers a cold cache.
 
-The triggers clear only when `RECAP_AUTOCLEAR=1`. Unset, or set to anything else, they send a herdr notification instead: "Recap ready", with the minutes left before the cache expires, or that it has expired.
+The triggers clear only when `RECAP_AUTOCLEAR=1`. Unset, or set to anything else:
 
-A clear is refused, with a herdr notification instead, when the input box holds text (read twice), a background command or subagent has not reported back, the pane is working or blocked, or herdr reports a different session in the pane.
+- herdr pane: a herdr notification, "Recap ready", with the minutes left before the cache expires, or that it has expired.
+- T3 thread: nothing is sent to the thread and no `t3` command runs, in the Stop hook or the trigger; the outcome goes to the ledger only. Any message to a thread starts a paid turn, and T3 shows no hook notice outside a turn.
+
+In a herdr pane, a clear is refused, with a herdr notification instead, when the input box holds text (read twice), a background command or subagent has not reported back, the pane is working or blocked, or herdr reports a different session in the pane.
+
+In a T3 Code thread (`T3CODE_THREAD_ID` set, or `CLAUDE_CODE_ENTRYPOINT=t3-code`), the thread is the session's key and the trigger's target, also when T3 itself runs inside a herdr pane: every thread there shares the pane's `HERDR_PANE_ID`. The clear is `t3 thread send <thread> "/clear"`, which T3 runs as a local command with no model call. With `RECAP_AUTOCLEAR=1`, the Stop hook reads the thread's run count with `t3 thread show` (about 0.3 s); if that takes more than 1.5 s, it schedules nothing and logs `skip arm`, so a slow `t3` cannot hold up the end of a turn. The clear is refused, with the reason in the ledger, when:
+
+- a background command or subagent has not reported back;
+- the thread is archived or snoozed;
+- the thread works for another agent (`worker thread`): a subagent thread, a thread delegated from another thread, or a thread an agent created (for example through T3's MCP launch tool);
+- the thread has a run in progress, a question waiting, background work, or waits on another thread;
+- the thread ran another turn since the Stop hook (its run count changed: `user returned`), or the run count was not recorded (`no run count`).
+
+The loader finds the cleared session from the pane or thread record. It also reads the new transcript's `derived-from` entry (`via: "clear"`) and prefers it when present, but in a T3 thread on Claude Code 2.1.348 that entry reached the file only after the SessionStart hooks returned, so there the record is what is used.
+
+Only interactive sessions are handled: Claude Code in a terminal (`cli`) and T3 Code threads (`t3-code`). Teammate sessions, headless `claude -p` runs and subagents are skipped. In the recap, every prompt in a T3 thread counts as a typed message, and the note T3 puts in front of messages sent through its tools ("[T3 Code: this message came through T3 Code's tools...]") is dropped from the recap; messages from another thread's agent or a scheduled task keep a short "[from T3 thread ...]" or "[from a T3 scheduled task]" tag.
 
 Blocking prompts to a cold cache (off by default, `RECAP_BLOCK_COLD=1` turns it on): a prompt is not sent, and makes no model call, when all of these hold:
 
@@ -55,17 +72,15 @@ Blocking prompts to a cold cache (off by default, `RECAP_BLOCK_COLD=1` turns it 
 - the cache has expired (idle longer than the cache lifetime);
 - the context is at least `RECAP_IDLE_MIN`;
 - the recap is current (the Stop hook wrote it and no message reached the transcript since; local commands such as `/context` do not count);
-- `/clear` in this pane would load it (the pane record names this session and has not been used).
+- `/clear` in this pane or T3 thread would load it (the pane or thread record names this session and has not been used).
 
 Otherwise the prompt gets the notice, which shows from 5 minutes before the cache lifetime ends. The block message says how long the session was idle and how large it is, that `/clear` starts a new session from the recap, and repeats your prompt so you can send it again. A prompt that starts with `++` goes through anyway. The hook cannot rewrite a prompt, so the `++` reaches the model with it; the hook tells the model to ignore it. The marker is not `!!` because `!` at the start of the input box switches Claude Code to shell mode. A leading T3 Code line (`[T3 Code: this message came through T3 Code's tools, ...]`) is ignored for the marker and left out of the repeated prompt.
 
 Only prompts a person typed are blocked. Claude Code marks each prompt with a source; turns it sends itself (background task reports, `/loop` and scheduled wakeups, messages from other sessions) only get the notice, so they are never lost. T3 Code runs Claude through the Agent SDK, so a prompt typed in a T3 thread arrives with source `sdk`; in a T3 session such a prompt counts as typed unless it starts with T3's tools line (a message from another agent or script). How T3 Code shows a block is not confirmed: in one earlier test it was recorded as a `system_notice` in the thread activity.
 
-Only interactive sessions are handled. Teammate sessions, headless `claude -p` runs and subagents are skipped.
-
 ## Install
 
-Requires [Bun](https://bun.sh), Claude Code and herdr.
+Requires [Bun](https://bun.sh), Claude Code, and herdr or T3 Code.
 
 ```sh
 git clone https://github.com/theaiteam-dev/recap ~/recap
@@ -97,16 +112,19 @@ Optional: the `mods/recap-note` mod shows one line under the prompt after a clea
 | `RECAP_BLOCK_COLD` | unset | `1` blocks a typed prompt sent to an expired cache when `/clear` would load a current recap. Anything else only shows the notice. Start a prompt with `++` to send it anyway. |
 | `RECAP_DIR` | `~/.cache/recap` | Where recaps, pane records and the ledger are kept. |
 | `RECAP_SPLIT` | unset | `1` assigns each chain of sessions to clear or control, for measuring. |
+| `RECAP_T3_SIZE_DELAY_MIN` | `10` | Minutes after the turn at which a T3 thread's size trigger fires. |
+| `RECAP_IDLE_DELAY_S` | unset | Test only. Fires the idle trigger this many seconds after the turn instead of 5 minutes before the cache expires. The size trigger keeps its delay. |
+| `RECAP_T3_BIN` | `t3` | Test only. The T3 Code CLI to run; the unit tests point it at a stub. |
 
 For one release, the old names from skim are still read: each `SKIM_HANDOFF_*` variable is used when its `RECAP_*` name is unset, and `~/.cache/skim-handoff` is used in place when `~/.cache/recap` does not exist and no directory is set.
 
 ## Files and privacy
 
-Everything stays on your machine. Under the data directory: `sessions/` holds each session's recap and state, `panes/` maps herdr panes to sessions, `loaded/` holds the recap a cleared session started from, and `ledger.jsonl` records every decision. Recaps contain your conversation text, so treat the directory like your transcripts.
+Everything stays on your machine. Under the data directory: `sessions/` holds each session's recap and state, `panes/` maps herdr panes and T3 threads (`t3--<thread>`) to sessions, `loaded/` holds the recap a cleared session started from, and `ledger.jsonl` records every decision. Recaps contain your conversation text, so treat the directory like your transcripts.
 
 ### Ledger
 
-One JSON object per line, with `at` and `event`. A `fire` line's `outcome` says what the trigger did: `cleared`, `notify only`, `user returned` (a turn started or ended after the trigger was scheduled, so it stood down), `input box not empty`, and others. Ledgers written before v1 use two names for `user returned`: `superseded` and `turn in progress`. Count them together, for example:
+One JSON object per line, with `at` and `event`. A `fire` line's `outcome` says what the trigger did: `cleared`, `notify only`, `user returned` (a turn started or ended after the trigger was scheduled, so it stood down; `cancelled: true` when the next Stop hook killed it while it slept), `input box not empty`, `worker thread`, `no run count`, and others. Ledgers written before v1 use two names for `user returned`: `superseded` and `turn in progress`. Count them together, for example:
 
 ```sh
 jq -r 'select(.event=="fire") | .outcome | if .=="superseded" or .=="turn in progress" then "user returned" else . end' ledger.jsonl | sort | uniq -c
@@ -124,10 +142,17 @@ bun bin/recap.ts note <transcript.jsonl>   # print the recap for any transcript
 
 ## Known limits
 
-- Only herdr panes are cleared. Elsewhere the recap is written but nothing is scheduled.
+- Only herdr panes and T3 threads are cleared. Elsewhere the recap is written but nothing is scheduled.
+- In T3, a reset made in T3 itself (`/clear` typed in the web composer, Start fresh) reaches Claude as a new session with source `startup`, so the recap is not loaded ([#12](https://github.com/theaiteam-dev/recap/issues/12)). Only the CLI clear that Recap sends gives source `clear`.
+- T3 does not show the loader's SessionStart `systemMessage` after a CLI clear, and drops a Stop hook's `systemMessage` on purpose, so a T3 thread gets no "recap ready" or "recap loaded" notice yet.
+- T3's own idle compaction can act on the same thread; set it to "never" when Recap clears T3 threads.
 - A manual `/clear` loads whatever recap exists. If the last turn was interrupted, the recap is one turn behind, and if there is none the new session starts empty without saying so.
 - A headless `claude -p` run inside a pane reports its own session id to herdr, which blocks the clear until the pane reports again.
 - A session that ever started a teammate is never cleared automatically.
+- T3 threads that are subagents, delegated, or created by an agent (`createdBy: "agent"`, which includes threads launched through T3's MCP tools) are never cleared automatically.
+- The T3 trigger does not check that the thread still holds the session that scheduled it. After a T3 "Start fresh" with no new turn, an armed trigger would clear the fresh session and load the old recap into it. The run-count and transcript checks cover every case that includes a turn.
+- A prompt that arrives between the T3 trigger's status check and its `/clear` makes T3 queue the clear after that turn.
+- Thread ids are turned into file names by replacing characters outside `A-Za-z0-9_.-`, so two ids that differ only in those characters share a record. Real ids are about 75 characters and do not collide in practice.
 
 ## Development
 
@@ -135,6 +160,8 @@ bun bin/recap.ts note <transcript.jsonl>   # print the recap for any transcript
 bun install
 bun run check
 ```
+
+Every test file imports `tests/setup.ts` first. It points `RECAP_DIR` at a temporary directory, stubs the herdr and `t3` CLIs, and drops inherited `RECAP_*`, `HERDR_*`, `T3CODE_*` and `CLAUDE_CODE_ENTRYPOINT` variables, so a test run from any directory or from inside a T3 thread never touches live data or a real thread.
 
 ## License
 

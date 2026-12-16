@@ -1,3 +1,4 @@
+import "../setup.ts"; // first: isolates the test from live data and real CLIs, from any directory
 import { expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

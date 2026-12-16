@@ -1,5 +1,6 @@
 // Runs the real UserPromptSubmit hook (bin/recap.ts prompt) against a scratch data directory
 // and checks the JSON it prints.
+import "../setup.ts"; // first: isolates the test from live data and real CLIs, from any directory
 import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,11 +14,15 @@ afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true 
 const SESSION = "s-cold";
 const PANE = { HERDR_SESSION: "test", HERDR_PANE_ID: "p1" };
 const PANE_FILE = "test--p1.json";
+/** A T3 Code thread outside herdr: the env T3 gives its Claude sessions. */
+const THREAD = { CLAUDE_CODE_ENTRYPOINT: "t3-code", T3CODE_THREAD_ID: "mcp:recap-prompt-thread" };
+const THREAD_FILE = "t3--mcp_recap-prompt-thread.json";
+const TOOLS_LINE = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]";
 
-interface Setup { idleMinutes?: number; ttlMinutes?: number; pane?: "same" | "other" | "consumed" | "none" }
+interface Setup { idleMinutes?: number; ttlMinutes?: number; pane?: "same" | "other" | "consumed" | "none"; recordFile?: string }
 
 /** A data directory with a session idle for `idleMinutes`, its recap, its transcript and (optionally) its pane record. */
-function setup({ idleMinutes = 120, ttlMinutes = 60, pane = "same" }: Setup = {}): string {
+function setup({ idleMinutes = 120, ttlMinutes = 60, pane = "same", recordFile = PANE_FILE }: Setup = {}): string {
   const dir = mkdtempSync(join(tmpdir(), "recap-prompt-"));
   dirs.push(dir);
   mkdirSync(join(dir, "sessions"), { recursive: true });
@@ -33,7 +38,7 @@ function setup({ idleMinutes = 120, ttlMinutes = 60, pane = "same" }: Setup = {}
     summary: "", updatedAt: lastCallAt, seq: 1,
   }));
   if (pane !== "none") {
-    writeFileSync(join(dir, "panes", PANE_FILE), JSON.stringify({
+    writeFileSync(join(dir, "panes", recordFile), JSON.stringify({
       sessionId: pane === "other" ? "s-other" : SESSION, root: SESSION, note, summary: "", at: lastCallAt, reason: "manual",
       ...(pane === "consumed" ? { consumed: true } : {}),
     }));
@@ -41,12 +46,12 @@ function setup({ idleMinutes = 120, ttlMinutes = 60, pane = "same" }: Setup = {}
   return dir;
 }
 
-function run(dir: string, input: Record<string, unknown>, block = true): unknown {
+function run(dir: string, input: Record<string, unknown>, block = true, place: Record<string, string> = PANE): unknown {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v !== undefined && !/^(RECAP_|SKIM_HANDOFF_|HERDR_|T3_|T3CODE_|CLAUDE_CODE_ENTRYPOINT$)/.test(k)) env[k] = v;
   }
-  Object.assign(env, PANE, { RECAP_DIR: dir }, block ? { RECAP_BLOCK_COLD: "1" } : {});
+  Object.assign(env, place, { RECAP_DIR: dir }, block ? { RECAP_BLOCK_COLD: "1" } : {});
   const p = Bun.spawnSync(["bun", BIN, "prompt"], { env, stdin: new TextEncoder().encode(JSON.stringify({ session_id: SESSION, ...input })) });
   const out = p.stdout.toString();
   return out ? JSON.parse(out) : null;
@@ -100,4 +105,18 @@ test("a 5-minute cache is not blocked seconds after the reply, and is blocked on
   const early = run(setup({ idleMinutes: 0.2, ttlMinutes: 5 }), { source: "user", prompt: "fix it" }) as { decision?: string } | null;
   expect(early?.decision).toBeUndefined();
   expect((run(setup({ idleMinutes: 6, ttlMinutes: 5 }), { source: "user", prompt: "fix it" }) as { decision?: string }).decision).toBe("block");
+});
+
+test("in a T3 thread, a prompt typed in the composer (source sdk) to an expired cache with a thread record is blocked", () => {
+  const out = run(setup({ recordFile: THREAD_FILE }), { source: "sdk", prompt: "fix it" }, true, THREAD) as { decision?: string };
+  expect(out.decision).toBe("block");
+});
+
+test("in a T3 thread, a prompt sent through T3's tools gets the notice, not a block", () => {
+  const out = run(setup({ recordFile: THREAD_FILE }), { source: "sdk", prompt: `${TOOLS_LINE}\n\nfix it` }, true, THREAD);
+  expect(out).toEqual(NOTICE);
+});
+
+test("in a T3 thread, a herdr pane record does not count: /clear in the thread would not load it", () => {
+  expect(run(setup(), { source: "sdk", prompt: "fix it" }, true, THREAD)).toEqual(NOTICE);
 });

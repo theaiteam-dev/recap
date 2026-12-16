@@ -15,7 +15,7 @@ import {
   arm, inT3, loadedNote, log, paneKey, readLoaded, readPane, readSession, sessionNote, thisPane, thisThread, threadKey, write, writeLoaded, writePane, writeSession,
   type SessionState,
 } from "./state.ts";
-import { freshRun, t3StatePath } from "./t3state.ts";
+import { freshRun, t3Session, t3StatePath } from "./t3state.ts";
 import { readThread, sendClear as sendThreadClear, threadStatus } from "./t3.ts";
 import { parseTranscript, pendingJobs, type Session } from "./transcript.ts";
 
@@ -127,6 +127,13 @@ export async function stop(input: HookInput): Promise<void> {
   for (let i = 0; i < 6 && !replied(s); i++) { await sleep(300); s = parseTranscript(input.transcript_path); }
   const why = eligible(s);
   if (why) { log("skip", { session: input.session_id, why }); return; }
+  // In a T3 thread only the thread's own session writes a recap, the record or a trigger: a
+  // `claude -p` run from the agent's shell inherits the thread's environment (see t3Session).
+  const thread = thisThread();
+  if (thread) {
+    const own = t3Session(thread, input.session_id, t3StatePath());
+    if (!own.own) { log("skip", { session: input.session_id, why: own.why, thread }); return; }
+  }
   // A Stop hook always follows a model call. If this turn's reply still is not on disk after the
   // wait, the parsed call time is a turn old (seen in the ledger: -539 s idle schedules), so take
   // the call as made now rather than skip the idle trigger of a warm cache. Full fix: #14.
@@ -316,6 +323,19 @@ export function sessionStart(input: HookInput): void {
       return;
     }
     run = fresh.run;
+    const own = t3Session(process.env.T3CODE_THREAD_ID ?? "", input.session_id, t3StatePath());
+    if (!own.own) {
+      log("no load", { session: input.session_id, from: previous.sessionId, why: own.why, source: "startup", run });
+      return;
+    }
+  } else if (previous && thisThread()) {
+    // A clear in a T3 thread: T3 lists the new session id only after SessionStart, so the session
+    // cleared from must be the thread's own. A clear in a session T3 did not start leaves the record.
+    const own = t3Session(thisThread(), previous.sessionId, t3StatePath());
+    if (!own.own) {
+      log("no load", { session: input.session_id, from: previous.sessionId, why: own.why });
+      return;
+    }
   }
   // The record names a session that took a recap but never reached a Stop (an interrupted first
   // turn, a second clear or fresh start before any turn ended). That session is gone and the new

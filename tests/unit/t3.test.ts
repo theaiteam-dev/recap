@@ -11,6 +11,7 @@ import {
 } from "../../src/state.ts";
 import { parseThreadShow, workerReason } from "../../src/t3.ts";
 import { parseTranscript } from "../../src/transcript.ts";
+import { t3State } from "../fixtures/t3-state.ts";
 
 const FIXTURES = join(import.meta.dir, "..", "fixtures");
 const IDLE = readFileSync(join(FIXTURES, "t3-thread-show-idle.json"), "utf8");
@@ -181,9 +182,15 @@ test("thread status: waiting on a question, background tasks, archived and snooz
 
 let stubLog = "";
 const saved: Record<string, string | undefined> = {};
+/** The Claude sessions T3 started for THREAD, in the stub state DB at T3CODE_HOME (see own-session.test.ts). */
+let owned: string[] = [];
+function own(...ids: string[]): void {
+  owned = [...owned, ...ids];
+  t3State(process.env.T3CODE_HOME!, THREAD, [], owned, process.env.T3CODE_HOME!);
+}
 beforeEach(() => {
   stubLog = join(tmp(), "calls.log");
-  for (const k of ["T3CODE_THREAD_ID", "RECAP_AUTOCLEAR", "T3_STUB_LOG", "T3_STUB_SHOW", "T3_STUB_NEW_SESSION", "T3_STUB_NEW_TRANSCRIPT", "T3_STUB_SLEEP_MS", "HERDR_PANE_ID", "HERDR_SESSION", "CLAUDE_CODE_ENTRYPOINT"]) saved[k] = process.env[k];
+  for (const k of ["T3CODE_HOME", "T3CODE_THREAD_ID", "RECAP_AUTOCLEAR", "T3_STUB_LOG", "T3_STUB_SHOW", "T3_STUB_NEW_SESSION", "T3_STUB_NEW_TRANSCRIPT", "T3_STUB_SLEEP_MS", "HERDR_PANE_ID", "HERDR_SESSION", "CLAUDE_CODE_ENTRYPOINT"]) saved[k] = process.env[k];
   process.env.T3_STUB_LOG = stubLog;
   process.env.T3CODE_THREAD_ID = THREAD;
   delete process.env.RECAP_AUTOCLEAR;
@@ -191,6 +198,9 @@ beforeEach(() => {
   delete process.env.HERDR_SESSION;
   delete process.env.T3_STUB_SLEEP_MS;
   process.env.CLAUDE_CODE_ENTRYPOINT = "t3-code";
+  process.env.T3CODE_HOME = tmp();
+  owned = [];
+  own();
 });
 afterEach(() => {
   for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
@@ -213,6 +223,7 @@ let n = 0;
 /** A T3 session whose Stop hook ran: transcript, state and thread record on disk. */
 function t3Session(extra: Partial<SessionState> = {}): SessionState {
   const id = `t3-unit-${process.pid}-${n++}`;
+  own(id);
   const path = transcript([t3User("work on the parser"), reply("parser done")]);
   const state: SessionState = {
     sessionId: id, root: id, transcript: path, cwd: tmp(), pane: "", thread: THREAD, context: 150_000,
@@ -374,6 +385,7 @@ test("derived-from names a session that already started from a recap and ended n
   // The first clear loaded old's recap into middle; middle ends no turn, so it has no recap of its own.
   await captureStdout(() => sessionStart({ source: "clear", session_id: middle, transcript_path: "" }));
   expect(readPane(threadKey(THREAD))).toMatchObject({ sessionId: middle, loadedFrom: old.sessionId });
+  own(middle); // T3 lists the session a /clear started once that session reports its id
   const fresh = `new-${middle}`;
   const path = transcript([derived([{ type: "claude_code_session", id: middle, via: "clear" }])]);
   const out = JSON.parse(await captureStdout(() => sessionStart({ source: "clear", session_id: fresh, transcript_path: path }))) as { systemMessage?: string; hookSpecificOutput?: { additionalContext?: string } };
@@ -419,6 +431,7 @@ afterAll(() => { for (const pid of spawned) { try { process.kill(-pid, "SIGTERM"
 
 /** Runs the Stop hook on a large T3 session (size trigger) and returns its saved state. */
 async function stopT3(id: string): Promise<SessionState> {
+  if (!owned.includes(id)) own(id);
   const big = { ...reply("all done", new Date().toISOString()), message: { ...reply("all done").message, usage: { input_tokens: 10, cache_read_input_tokens: 250_000 } } };
   const path = transcript([t3User("work on the parser", new Date(Date.now() - 5000).toISOString()), big]);
   await stop({ session_id: id, transcript_path: path, cwd: tmp() });

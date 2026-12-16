@@ -4,6 +4,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { coldPrompt, isCold, recapCurrent } from "./cold.ts";
 import { DIR, setting } from "./env.ts";
 import { notify, paneAgent, paneBoxEmpty, sendClear } from "./herdr.ts";
 import { idleNotice, MARGIN_MIN, minutesLeft, plan } from "./idle.ts";
@@ -170,15 +171,26 @@ export function sessionStart(input: HookInput): void {
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } }));
 }
 
-/** UserPromptSubmit hook: tell the user when this prompt will re-cache a large, cold context. Notice only. */
+/**
+ * UserPromptSubmit hook: tell the user when this prompt will re-cache a large, cold context.
+ * With RECAP_BLOCK_COLD=1 and a current recap, block it instead (see cold.ts).
+ */
 export function prompt(input: HookInput): void {
   if (!input.session_id) return;
   const state = readSession(input.session_id);
-  if (!state || state.context < IDLE_MIN || !state.lastCallAt) return;
+  if (!state || !state.lastCallAt) return;
   const idleMinutes = (Date.now() - Date.parse(state.lastCallAt)) / 60_000;
-  if (idleMinutes <= state.ttlMinutes - MARGIN_MIN) return;
-  log("cold prompt", { session: input.session_id, context: state.context, idleMinutes: Math.round(idleMinutes) });
-  process.stdout.write(JSON.stringify({
-    systemMessage: `recap: the cache is cold (${Math.round(idleMinutes)} min idle) and this session holds ${Math.round(state.context / 1000)}k tokens. This prompt re-caches all of it. /clear resumes from the recap instead.`,
-  }));
+  const block = setting("BLOCK_COLD") === "1";
+  // Reading the transcript is only needed when the prompt could be blocked.
+  const current = block && state.context >= IDLE_MIN && isCold(idleMinutes, state.ttlMinutes, MARGIN_MIN)
+    && recapCurrent(sessionNote(state.sessionId), state.transcript, state.updatedAt);
+  const d = coldPrompt({
+    block, context: state.context, idleMin: IDLE_MIN, idleMinutes, ttlMinutes: state.ttlMinutes, marginMinutes: MARGIN_MIN,
+    recapCurrent: current, prompt: input.prompt ?? "",
+  });
+  if (d.action === "none") return;
+  log("cold prompt", { session: input.session_id, context: state.context, idleMinutes: Math.round(idleMinutes), blocked: d.action === "block", ...(d.action === "marker" ? { marker: true } : {}) });
+  if (d.action === "notice") process.stdout.write(JSON.stringify({ systemMessage: d.message }));
+  else if (d.action === "block") process.stdout.write(JSON.stringify({ decision: "block", reason: d.reason, hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true } }));
+  else process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: d.context } }));
 }

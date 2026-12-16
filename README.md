@@ -38,7 +38,7 @@ In a replay of 39 sessions cut at 200k tokens, a blind judge scored continuation
 |---|---|
 | `Stop` | Rewrites the recap for the session (about 40 ms on a 3.9 MB transcript). Schedules a size or idle trigger. |
 | `SessionStart` (matcher `clear`) | Loads the recap saved for this pane into the new session, once. |
-| `UserPromptSubmit` | Tells you when a prompt will re-cache a large context whose cache has gone cold. |
+| `UserPromptSubmit` | Tells you when a prompt will re-cache a large context whose cache has gone cold. With `RECAP_BLOCK_COLD=1`, blocks that prompt instead when a current recap exists (see below). |
 
 Triggers, inside herdr panes only:
 
@@ -48,6 +48,8 @@ Triggers, inside herdr panes only:
 The triggers clear only when `RECAP_AUTOCLEAR=1`. Unset, or set to anything else, they send a herdr notification instead: "Recap ready", with the minutes left before the cache expires, or that it has expired.
 
 A clear is refused, with a herdr notification instead, when the input box holds text (read twice), a background command or subagent has not reported back, the pane is working or blocked, or herdr reports a different session in the pane.
+
+Blocking prompts to a cold cache (off by default, `RECAP_BLOCK_COLD=1` turns it on): when the cache is cold (idle longer than the cache lifetime minus 5 minutes), the context is at least `RECAP_IDLE_MIN`, and the recap is current (the Stop hook wrote it and no message reached the transcript since), the prompt is not sent and makes no model call. The message says how long the session was idle and how large it is, that `/clear` starts a new session from the recap, and repeats your prompt so you can send it again. A prompt that starts with `++` goes through anyway. The hook cannot rewrite a prompt, so the `++` reaches the model with it; the hook tells the model to ignore it. The marker is not `!!` because `!` at the start of the input box switches Claude Code to shell mode. In T3 Code the message is recorded as a system notice in the thread.
 
 Only interactive sessions are handled. Teammate sessions, headless `claude -p` runs and subagents are skipped.
 
@@ -81,7 +83,8 @@ Optional: the `mods/recap-note` mod shows one line under the prompt after a clea
 |---|---|---|
 | `RECAP_AUTOCLEAR` | unset | `1` lets the triggers clear. Unset or any other value notifies only. |
 | `RECAP_SIZE` | `200000` | Size trigger, in context tokens. |
-| `RECAP_IDLE_MIN` | `100000` | Smallest context the idle trigger acts on. |
+| `RECAP_IDLE_MIN` | `100000` | Smallest context the idle trigger and the cold-prompt notice or block act on. |
+| `RECAP_BLOCK_COLD` | unset | `1` blocks a prompt sent to a cold cache when a current recap exists. Anything else only shows the notice. Start a prompt with `++` to send it anyway. |
 | `RECAP_DIR` | `~/.cache/recap` | Where recaps, pane records and the ledger are kept. |
 | `RECAP_SPLIT` | unset | `1` assigns each chain of sessions to clear or control, for measuring. |
 

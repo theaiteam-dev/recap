@@ -50,8 +50,6 @@ export interface Previous {
   loadedFrom?: string;
   /** How the old session was found. A derived-from entry is a direct link; a pane or thread record may be stale. */
   via?: "derived-from" | "record" | "retry";
-  /** The T3 run that opened the session the record names, when a T3 startup loaded its recap (#12). */
-  run?: string;
 }
 
 export interface Lookup { session_id: string; transcript_path?: string | undefined; source?: string | undefined }

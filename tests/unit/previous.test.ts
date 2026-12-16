@@ -120,9 +120,36 @@ describe("recap session-start (the hook, run as a command)", () => {
     expect(JSON.parse(readFileSync(paneFile(dir), "utf8"))).toMatchObject({ sessionId: NEW, note: "", loadedFrom: OLD });
   });
 
-  test("a second clear with no turn between says already loaded once, with the id of the session just cleared", () => {
+  test("a second clear with no turn between loads the same recap again (retry): the cleared session never reached a Stop", () => {
     const dir = dataDir(true);
     run(dir, NEW);
+    const second = "dddd4444-0000-4000-8000-000000000004";
+    const out = run(dir, second);
+    expect(out.systemMessage).toMatch(/^Loaded recap from \d\d:\d\d: fix the status line$/);
+    expect(out.hookSpecificOutput?.additionalContext).toContain("# Recap\nfix the status line");
+    expect(JSON.parse(readFileSync(paneFile(dir), "utf8"))).toMatchObject({ sessionId: second, note: "", loadedFrom: OLD });
+    const loads = readFileSync(join(dir, "ledger.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.event === "load");
+    expect(loads.map((l) => [l.session, l.from, l.via])).toEqual([[NEW, OLD, "record"], [second, OLD, "retry"]]);
+  });
+
+  test("a clear after the loaded session reached a Stop loads that session's newer recap, as before", () => {
+    const dir = dataDir(true);
+    run(dir, NEW);
+    // NEW's Stop: its own recap and a record naming it (what stop() writes).
+    const note = join(dir, "sessions", `${NEW}.md`);
+    writeFileSync(note, "# Recap\nnewer work in NEW\n");
+    writeFileSync(join(dir, "sessions", `${NEW}.json`), JSON.stringify({ sessionId: NEW, root: OLD, lastCallAt: new Date().toISOString(), seq: 1 }));
+    writeFileSync(paneFile(dir), JSON.stringify(record({ sessionId: NEW, root: OLD, note, summary: "newer work", at: new Date().toISOString() })));
+    const out = run(dir, "dddd4444-0000-4000-8000-000000000004");
+    expect(out.hookSpecificOutput?.additionalContext).toContain("newer work in NEW");
+    expect(out.hookSpecificOutput?.additionalContext).not.toContain("fix the status line");
+  });
+
+  test("already loaded once remains for a session that reached a Stop but left the record without a recap", () => {
+    const dir = dataDir(true);
+    run(dir, NEW);
+    // NEW made a model call (lastCallAt) but the record still has no recap for it.
+    writeFileSync(join(dir, "sessions", `${NEW}.json`), JSON.stringify({ sessionId: NEW, root: OLD, lastCallAt: new Date().toISOString(), seq: 1 }));
     const out = run(dir, "dddd4444-0000-4000-8000-000000000004");
     expect(out.systemMessage).toBe(`No recap loaded: already loaded once. This session starts empty. Resume the old one with claude --resume ${NEW}.`);
     expect(out.hookSpecificOutput).toBeUndefined();
@@ -243,7 +270,7 @@ describe("a late Stop after a clear (its reply wait ends after the new session s
 
   const record = (dir: string) => JSON.parse(readFileSync(join(dir, "panes", "test--p_late.json"), "utf8"));
 
-  test("Stop A, clear to B (loads A), Stop A again, clear to C: C does not load A a second time", () => {
+  test("Stop A, clear to B (loads A), Stop A again, clear to C: the late Stop keeps the record, and C gets B's copy by retry", () => {
     const dir = mkdtempSync(join(tmpdir(), "recap-late-"));
     const t = transcript(dir);
     hook(dir, "stop", { session_id: A, transcript_path: t, cwd: dir });
@@ -256,9 +283,12 @@ describe("a late Stop after a clear (its reply wait ends after the new session s
     expect(record(dir)).toMatchObject({ sessionId: B, loadedFrom: A });
     expect(readFileSync(join(dir, "ledger.jsonl"), "utf8")).toContain('"event":"keep record"');
 
+    // B ended no turn, so C starts as empty as B did: it gets the recap B got, from loaded/, once.
     const out = hook(dir, "session-start", { session_id: C, source: "clear", transcript_path: "", cwd: dir });
-    expect(out.systemMessage).toBe(`No recap loaded: already loaded once. This session starts empty. Resume the old one with claude --resume ${B}.`);
-    expect(out.hookSpecificOutput).toBeUndefined();
+    expect(out.systemMessage).toStartWith("Loaded recap from ");
+    expect(out.hookSpecificOutput?.additionalContext).toContain(readFileSync(join(dir, "loaded", `${B}.md`), "utf8").trim());
+    expect(record(dir)).toMatchObject({ sessionId: C, loadedFrom: A });
+    expect(readFileSync(join(dir, "ledger.jsonl"), "utf8")).toContain('"via":"retry"');
   });
 
   test("a clear that loaded nothing is kept too: the late Stop does not turn it into a load", () => {

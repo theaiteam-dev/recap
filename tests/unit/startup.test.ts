@@ -209,14 +209,14 @@ const startup = (dir: string, session: string, env: Record<string, string> = T3)
 const FRESH: Run[] = [{ ordinal: 1, status: "completed" }, { ordinal: 2, status: "running", fresh: true }];
 
 describe("startup in a T3 thread from a fresh-context run loads the recap once", () => {
-  test("loads the recap, takes over the record with the run id, and logs the load", () => {
+  test("loads the recap, takes over the record, and logs the load with the run id", () => {
     const dir = readyThread();
     t3State(dir, FRESH);
     const out = startup(dir, NEW);
     expect(out.hookSpecificOutput?.additionalContext).toContain("# Recap\nfix the status line");
     expect(out.systemMessage).toMatch(/^Loaded recap from /);
     expect(existsSync(join(dir, "loaded", `${NEW}.md`))).toBe(true);
-    expect(recordOf(dir)).toMatchObject({ sessionId: NEW, note: "", loadedFrom: OLD, run: "run:2" });
+    expect(recordOf(dir)).toMatchObject({ sessionId: NEW, note: "", loadedFrom: OLD });
     expect(last(dir, "load")).toMatchObject({ session: NEW, from: OLD, source: "startup", run: "run:2", split: false });
     // A trigger the old session armed before the fresh start now stands down: a later session holds the record.
     expect(heldByLaterSession(recordOf(dir) as unknown as PaneState, OLD, OLD)).toBe(true);
@@ -228,16 +228,16 @@ describe("startup in a T3 thread from a fresh-context run loads the recap once",
     expect(startup(dir, NEW).hookSpecificOutput?.additionalContext).toContain("# Recap");
   });
 
-  test("a second fresh start with no turn between loads nothing and says why", () => {
+  test("a second fresh start with no Stop between (another run) loads the same recap again by retry", () => {
     const dir = readyThread();
     t3State(dir, FRESH);
     startup(dir, NEW);
-    t3State(dir, [...FRESH.slice(0, 1), { ordinal: 2, status: "completed", fresh: true }, { ordinal: 3, status: "running", fresh: true }]);
+    t3State(dir, [...FRESH.slice(0, 1), { ordinal: 2, status: "interrupted", fresh: true }, { ordinal: 3, status: "running", fresh: true }]);
     const out = startup(dir, THIRD);
-    expectNoLoad(dir, out, THIRD);
-    expect(out.systemMessage).toBe(`No recap loaded: already loaded once. This session starts empty. Resume the old one with claude --resume ${NEW}.`);
-    expect(last(dir, "no load")).toMatchObject({ session: THIRD, why: "already loaded once", source: "startup", run: "run:3" });
-    expect(ledger(dir).filter((l) => l.event === "load")).toHaveLength(1);
+    expect(out.hookSpecificOutput?.additionalContext).toContain("# Recap\nfix the status line");
+    expect(recordOf(dir)).toMatchObject({ sessionId: THIRD, loadedFrom: OLD });
+    expect(last(dir, "load")).toMatchObject({ session: THIRD, from: OLD, via: "retry", source: "startup", run: "run:3" });
+    expect(ledger(dir).filter((l) => l.event === "load")).toHaveLength(2);
   });
 
   test("a start-up retry of the same run loads again when the first attempt never reached a Stop", () => {
@@ -246,11 +246,26 @@ describe("startup in a T3 thread from a fresh-context run loads the recap once",
     startup(dir, NEW);
     const out = startup(dir, THIRD);
     expect(out.hookSpecificOutput?.additionalContext).toContain("# Recap\nfix the status line");
-    expect(recordOf(dir)).toMatchObject({ sessionId: THIRD, loadedFrom: OLD, run: "run:2" });
+    expect(recordOf(dir)).toMatchObject({ sessionId: THIRD, loadedFrom: OLD });
     expect(last(dir, "load")).toMatchObject({ session: THIRD, from: OLD, via: "retry", run: "run:2" });
   });
 
-  test("the same run after the first session's Stop does not load again", () => {
+  test("a fresh start after the loaded session reached a Stop loads that session's newer recap", () => {
+    const dir = readyThread();
+    t3State(dir, FRESH);
+    startup(dir, NEW);
+    const note = join(dir, "sessions", `${NEW}.md`);
+    writeFileSync(note, "# Recap\nnewer work in NEW\n");
+    writeFileSync(join(dir, "sessions", `${NEW}.json`), JSON.stringify({ sessionId: NEW, root: OLD, lastCallAt: new Date().toISOString(), seq: 1 }));
+    writeFileSync(join(dir, "panes", RECORD), JSON.stringify({ sessionId: NEW, root: OLD, note, summary: "newer work", at: new Date().toISOString(), reason: "manual" }));
+    t3State(dir, [...FRESH.slice(0, 1), { ordinal: 2, status: "completed", fresh: true }, { ordinal: 3, status: "running", fresh: true }]);
+    const ctx = startup(dir, THIRD).hookSpecificOutput?.additionalContext ?? "";
+    expect(ctx).toContain("newer work in NEW");
+    expect(ctx).not.toContain("fix the status line");
+    expect(last(dir, "load")).toMatchObject({ session: THIRD, from: NEW, via: "record" });
+  });
+
+  test("already loaded once remains when the loaded session made a model call but the record has no recap for it", () => {
     const dir = readyThread();
     t3State(dir, FRESH);
     startup(dir, NEW);

@@ -42,8 +42,6 @@ export interface PaneState {
   sessionId: string; root: string; note: string; summary: string; at: string; reason: string; consumed?: boolean;
   /** Set on the record of a session that started from a recap: the session that recap came from. */
   loadedFrom?: string;
-  /** Set when a T3 startup loaded the recap: the T3 run that opened the session (#12, start-up retry). */
-  run?: string;
 }
 export interface Loaded { from: string; summary: string; at: string; reason: string }
 

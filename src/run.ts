@@ -316,13 +316,18 @@ export function sessionStart(input: HookInput): void {
       return;
     }
     run = fresh.run;
-    // A start-up retry: T3 reopened the same run under a new session id. The session the record
-    // names took the recap but never reached a Stop, so no model call saw it: load it again.
-    const loadedFrom = previous.loadedFrom;
-    if (previous.run === run && loadedFrom && !previous.note && !readSession(previous.sessionId)?.lastCallAt && existsSync(sessionNote(loadedFrom))) {
-      const { loadedFrom: _, consumed: __, ...rest } = previous;
-      previous = { ...rest, sessionId: loadedFrom, note: sessionNote(loadedFrom), via: "retry" };
-    }
+  }
+  // The record names a session that took a recap but never reached a Stop (an interrupted first
+  // turn, a second clear or fresh start before any turn ended). That session is gone and the new
+  // one starts empty (a clear always does; a startup only gets here for a fresh-context run), so
+  // loading the same recap again is not a double load: it keeps the work.
+  // The copy in loaded/ is the exact recap that session took; the older session's own recap may
+  // have been rewritten since by a late Stop.
+  const loadedFrom = previous?.loadedFrom;
+  const copy = previous && loadedFrom ? [loadedNote(previous.sessionId), sessionNote(loadedFrom)].find((p) => existsSync(p)) : undefined;
+  if (previous && loadedFrom && copy && !previous.note && !readSession(previous.sessionId)?.lastCallAt) {
+    const { loadedFrom: _, consumed: __, ...rest } = previous;
+    previous = { ...rest, sessionId: loadedFrom, note: copy, via: "retry" };
   }
   const outcome = clearOutcome(previous, {
     noteExists: Boolean(previous?.note) && existsSync(previous?.note ?? ""),
@@ -337,7 +342,7 @@ export function sessionStart(input: HookInput): void {
   const sessionId = input.session_id;
   const takeOver = (loaded?: { from: string; summary: string }) => writePane(key, {
     sessionId, root, note: "", summary: loaded?.summary ?? "", at: now, reason: "clear",
-    ...(loaded ? { loadedFrom: loaded.from } : {}), ...(loaded && run ? { run } : {}),
+    ...(loaded ? { loadedFrom: loaded.from } : {}),
   });
   if (!outcome.load) {
     if (previous) takeOver();

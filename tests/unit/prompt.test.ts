@@ -19,7 +19,7 @@ const THREAD = { CLAUDE_CODE_ENTRYPOINT: "t3-code", T3CODE_THREAD_ID: "mcp:recap
 const THREAD_FILE = "t3--mcp_recap-prompt-thread.json";
 const TOOLS_LINE = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]";
 
-interface Setup { idleMinutes?: number; ttlMinutes?: number; pane?: "same" | "other" | "consumed" | "none"; recordFile?: string }
+interface Setup { idleMinutes?: number; ttlMinutes?: number; pane?: "same" | "other" | "consumed" | "loaded" | "none"; recordFile?: string }
 
 /** A data directory with a session idle for `idleMinutes`, its recap, its transcript and (optionally) its pane record. */
 function setup({ idleMinutes = 120, ttlMinutes = 60, pane = "same", recordFile = PANE_FILE }: Setup = {}): string {
@@ -39,8 +39,9 @@ function setup({ idleMinutes = 120, ttlMinutes = 60, pane = "same", recordFile =
   }));
   if (pane !== "none") {
     writeFileSync(join(dir, "panes", recordFile), JSON.stringify({
-      sessionId: pane === "other" ? "s-other" : SESSION, root: SESSION, note, summary: "", at: lastCallAt, reason: "manual",
-      ...(pane === "consumed" ? { consumed: true } : {}),
+      sessionId: pane === "other" ? "s-other" : SESSION, root: SESSION, note: pane === "loaded" ? "" : note, summary: "", at: lastCallAt,
+      reason: pane === "loaded" ? "clear" : "manual",
+      ...(pane === "consumed" ? { consumed: true } : {}), ...(pane === "loaded" ? { loadedFrom: "s-old" } : {}),
     }));
   }
   return dir;
@@ -58,6 +59,8 @@ function run(dir: string, input: Record<string, unknown>, block = true, place: R
 }
 
 const NOTICE = { systemMessage: "recap: the cache is cold (120 min idle) and this session holds 150k tokens. This prompt re-caches all of it. /clear resumes from the recap instead." };
+/** The notice when /clear would load nothing here. */
+const NOTICE_NO_CLEAR = { systemMessage: "recap: the cache is cold (120 min idle) and this session holds 150k tokens. This prompt re-caches all of it." };
 
 test("a typed prompt to an expired cache with a current recap and pane record is blocked", () => {
   const out = run(setup(), { source: "user", prompt: "fix the login bug" }) as { decision: string; reason: string; hookSpecificOutput: unknown };
@@ -89,10 +92,25 @@ test("a prompt with no source and no harness tag is blocked", () => {
   expect((run(setup(), { prompt: "fix it" }) as { decision?: string }).decision).toBe("block");
 });
 
-test("without a pane record /clear would load, the prompt gets the notice", () => {
-  expect(run(setup({ pane: "none" }), { source: "user", prompt: "fix it" })).toEqual(NOTICE);
-  expect(run(setup({ pane: "other" }), { source: "user", prompt: "fix it" })).toEqual(NOTICE);
-  expect(run(setup({ pane: "consumed" }), { source: "user", prompt: "fix it" })).toEqual(NOTICE);
+test("without a pane record /clear would load, the prompt gets the notice without the /clear advice", () => {
+  for (const block of [true, false]) {
+    expect(run(setup({ pane: "none" }), { source: "user", prompt: "fix it" }, block)).toEqual(NOTICE_NO_CLEAR);
+    expect(run(setup({ pane: "other" }), { source: "user", prompt: "fix it" }, block)).toEqual(NOTICE_NO_CLEAR);
+    expect(run(setup({ pane: "consumed" }), { source: "user", prompt: "fix it" }, block)).toEqual(NOTICE_NO_CLEAR);
+  }
+});
+
+test("outside a herdr pane or T3 thread the notice does not name /clear: the loader loads nothing there", () => {
+  expect(run(setup(), { source: "user", prompt: "fix it" }, false, {})).toEqual(NOTICE_NO_CLEAR);
+});
+
+test("the record the loader wrote for this session after a clear (no recap of its own yet) does not count", () => {
+  // sessionStart writes { sessionId: <new>, note: "", loadedFrom: <old> }: a /clear now would say "already loaded once".
+  expect(run(setup({ pane: "loaded" }), { source: "user", prompt: "fix it" })).toEqual(NOTICE_NO_CLEAR);
+});
+
+test("a record from more than a day ago still counts: /clear loads a recap of any age", () => {
+  expect((run(setup({ idleMinutes: 3 * 24 * 60 }), { source: "user", prompt: "fix it" }) as { decision?: string }).decision).toBe("block");
 });
 
 test("a 1-hour cache in its last 5 minutes gets the notice, not a block", () => {
@@ -118,5 +136,5 @@ test("in a T3 thread, a prompt sent through T3's tools gets the notice, not a bl
 });
 
 test("in a T3 thread, a herdr pane record does not count: /clear in the thread would not load it", () => {
-  expect(run(setup(), { source: "sdk", prompt: "fix it" }, true, THREAD)).toEqual(NOTICE);
+  expect(run(setup(), { source: "sdk", prompt: "fix it" }, true, THREAD)).toEqual(NOTICE_NO_CLEAR);
 });

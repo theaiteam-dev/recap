@@ -13,6 +13,8 @@ const cold: ColdPromptInput = {
   recapCurrent: true, paneReady: true, fromUser: true, prompt: "fix the login bug",
 };
 const NOTICE = "recap: the cache is cold (120 min idle) and this session holds 150k tokens. This prompt re-caches all of it. /clear resumes from the recap instead.";
+/** The notice when /clear would not load a recap here: it does not point at /clear. */
+const NOTICE_NO_CLEAR = "recap: the cache is cold (120 min idle) and this session holds 150k tokens. This prompt re-caches all of it.";
 
 test("a cold cache with a current recap blocks, and the reason names the idle time, the size, /clear and the prompt", () => {
   const d = coldPrompt(cold);
@@ -49,7 +51,14 @@ test("a context under the idle minimum does not block or warn", () => {
 
 test("no current recap, or no pane record /clear would load, falls back to the notice", () => {
   expect(coldPrompt({ ...cold, recapCurrent: false })).toEqual({ action: "notice", message: NOTICE });
-  expect(coldPrompt({ ...cold, paneReady: false })).toEqual({ action: "notice", message: NOTICE });
+  expect(coldPrompt({ ...cold, paneReady: false })).toEqual({ action: "notice", message: NOTICE_NO_CLEAR });
+});
+
+test("the notice names /clear only when /clear would load the recap", () => {
+  for (const block of [true, false]) {
+    expect(coldPrompt({ ...cold, block, paneReady: false, fromUser: false })).toEqual({ action: "notice", message: NOTICE_NO_CLEAR });
+    expect(coldPrompt({ ...cold, block, paneReady: true, fromUser: false })).toEqual({ action: "notice", message: NOTICE });
+  }
 });
 
 test("a prompt not typed by the user gets the notice, not a block", () => {

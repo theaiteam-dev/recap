@@ -1,0 +1,9 @@
+{"type":"user","timestamp":"2026-12-16T14:00:00.000Z","isSidechain":false,"message":{"role":"user","content":"fix the status line"},"promptSource":"typed"}
+{"type":"assistant","timestamp":"2026-12-16T14:01:50.000Z","isSidechain":false,"message":{"role":"assistant","id":"m2026-12-16T14:01:50.000Z","content":[{"type":"text","text":"done"}]}}
+{"type":"system","subtype":"stop_hook_summary","timestamp":"2026-12-16T14:02:05.000Z"}
+{"type":"last-prompt","leafUuid":"x"}
+{"type":"cost-state","totalCostUSD":0}
+{"type":"user","timestamp":"2026-12-16T14:20:00.000Z","isSidechain":false,"message":{"role":"user","content":"<command-name>/note</command-name>\n<command-message>note</command-message>"}}
+{"type":"user","timestamp":"2026-12-16T14:20:00.100Z","isSidechain":false,"message":{"role":"user","content":"<local-command-stdout></local-command-stdout>"}}
+{"type":"user","timestamp":"2026-12-16T14:20:01.000Z","isSidechain":false,"message":{"role":"user","content":"skill body"},"isMeta":true}
+{"type":"assistant","timestamp":"2026-12-16T14:21:00.000Z","isSidechain":true,"message":{"role":"assistant","id":"m2026-12-16T14:21:00.000Z","content":[{"type":"text","text":"subagent reply"}]}}

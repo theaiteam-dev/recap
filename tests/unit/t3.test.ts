@@ -183,7 +183,7 @@ let stubLog = "";
 const saved: Record<string, string | undefined> = {};
 beforeEach(() => {
   stubLog = join(tmp(), "calls.log");
-  for (const k of ["T3CODE_THREAD_ID", "RECAP_AUTOCLEAR", "T3_STUB_LOG", "T3_STUB_SHOW", "T3_STUB_CONSUME", "T3_STUB_SLEEP_MS", "HERDR_PANE_ID", "HERDR_SESSION", "CLAUDE_CODE_ENTRYPOINT"]) saved[k] = process.env[k];
+  for (const k of ["T3CODE_THREAD_ID", "RECAP_AUTOCLEAR", "T3_STUB_LOG", "T3_STUB_SHOW", "T3_STUB_NEW_SESSION", "T3_STUB_NEW_TRANSCRIPT", "T3_STUB_SLEEP_MS", "HERDR_PANE_ID", "HERDR_SESSION", "CLAUDE_CODE_ENTRYPOINT"]) saved[k] = process.env[k];
   process.env.T3_STUB_LOG = stubLog;
   process.env.T3CODE_THREAD_ID = THREAD;
   delete process.env.RECAP_AUTOCLEAR;
@@ -240,11 +240,14 @@ test("auto-clear sends /clear through the t3 CLI when the thread is idle and unc
   process.env.RECAP_AUTOCLEAR = "1";
   show();
   const s = t3Session();
-  process.env.T3_STUB_CONSUME = join(DIR, "panes", `${threadKey(THREAD)}.json`);
+  const fresh = `fresh-${s.sessionId}`;
+  process.env.T3_STUB_NEW_SESSION = fresh;
   await fire(s.sessionId, 1, "idle");
   expect(calls()).toEqual([["thread", "show", THREAD, "--json", "--messages", "0"], ["thread", "send", THREAD, "/clear"]]);
+  // The real loader ran in the new session and wrote itself into the thread record, naming the cleared session.
+  expect(readPane(threadKey(THREAD))).toMatchObject({ sessionId: fresh, note: "", loadedFrom: s.sessionId });
+  expect(readLoaded(fresh)).toMatchObject({ from: s.sessionId, reason: "idle" });
   expect(lastFire(s.sessionId).outcome).toBe("cleared");
-  expect(readPane(threadKey(THREAD))).toMatchObject({ sessionId: s.sessionId, reason: "idle" });
 });
 
 test("auto-clear sends nothing to a busy, archived, snoozed or re-run thread", async () => {
@@ -336,7 +339,8 @@ test("the loader finds the old session from the new transcript's derived-from en
   expect(out).toContain("heliotrope");
   expect(readFileSync(loadedNote(fresh), "utf8")).toContain("heliotrope");
   expect(readLoaded(fresh)).toMatchObject({ from: old.sessionId });
-  expect(readPane(threadKey(THREAD))?.consumed).toBe(true);
+  expect(readPane(threadKey(THREAD))).toMatchObject({ sessionId: fresh, note: "", loadedFrom: old.sessionId });
+  expect(JSON.parse(out).systemMessage).toStartWith("Loaded recap");
 });
 
 test("derived-from wins over a thread record that names another session", async () => {
@@ -348,7 +352,21 @@ test("derived-from wins over a thread record that names another session", async 
   const path = transcript([derived([{ type: "claude_code_session", id: old.sessionId, via: "clear" }])]);
   const out = await captureStdout(() => sessionStart({ source: "clear", session_id: fresh, transcript_path: path }));
   expect(out).toContain("from the derived-from session");
-  expect(readPane(threadKey(THREAD))?.consumed).toBeUndefined();
+  // The thread now holds the new session, loaded from the derived-from session.
+  expect(readPane(threadKey(THREAD))).toMatchObject({ sessionId: fresh, loadedFrom: old.sessionId });
+});
+
+test("derived-from names a session that already started from a recap and ended no turn: already loaded once", async () => {
+  const old = t3Session();
+  const middle = `mid-${old.sessionId}`;
+  // The first clear loaded old's recap into middle; middle ends no turn, so it has no recap of its own.
+  await captureStdout(() => sessionStart({ source: "clear", session_id: middle, transcript_path: "" }));
+  expect(readPane(threadKey(THREAD))).toMatchObject({ sessionId: middle, loadedFrom: old.sessionId });
+  const fresh = `new-${middle}`;
+  const path = transcript([derived([{ type: "claude_code_session", id: middle, via: "clear" }])]);
+  const out = JSON.parse(await captureStdout(() => sessionStart({ source: "clear", session_id: fresh, transcript_path: path }))) as Record<string, unknown>;
+  expect(out.systemMessage).toBe(`No recap loaded: already loaded once. This session starts empty. Resume the old one with claude --resume ${middle}.`);
+  expect(out.hookSpecificOutput).toBeUndefined();
 });
 
 test("with no derived-from entry, or one from another via, the loader falls back to the thread record", async () => {
@@ -358,7 +376,7 @@ test("with no derived-from entry, or one from another via, the loader falls back
     const fresh = `new-${old.sessionId}`;
     const out = await captureStdout(() => sessionStart({ source: "clear", session_id: fresh, transcript_path: transcript(entries) }));
     expect(out).toContain(`record for ${old.sessionId}`);
-    expect(readPane(threadKey(THREAD))?.consumed).toBe(true);
+    expect(readPane(threadKey(THREAD))).toMatchObject({ sessionId: fresh, loadedFrom: old.sessionId });
   }
 });
 

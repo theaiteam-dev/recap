@@ -1,0 +1,4 @@
+{"type":"user","timestamp":"2026-12-16T14:00:00.000Z","isSidechain":false,"message":{"role":"user","content":"fix the status line"},"promptSource":"typed"}
+{"type":"assistant","timestamp":"2026-12-16T14:01:50.000Z","isSidechain":false,"message":{"role":"assistant","id":"m2026-12-16T14:01:50.000Z","content":[{"type":"text","text":"done"}]}}
+{"type":"user","timestamp":"2026-12-16T14:15:00.000Z","isSidechain":false,"message":{"role":"user","content":"<command-name>/compact</command-name>\n<command-message>compact</command-message>"}}
+{"type":"user","timestamp":"2026-12-16T14:15:30.000Z","isSidechain":false,"isCompactSummary":true,"isVisibleInTranscriptOnly":true,"message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier part."}}

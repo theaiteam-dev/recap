@@ -4,7 +4,11 @@ import { readFileSync } from "node:fs";
 
 export interface Typed { ts: string; text: string }
 export interface Said { ts: string; text: string }
-export interface Started { ts: string; kind: "background command" | "subagent"; what: string; command: string; output?: string }
+export interface Started {
+  ts: string; kind: "background command" | "subagent"; what: string; command: string; output?: string;
+  /** A team member ("Spawned successfully"): it reports through teammate messages and never sends a <task-notification>. */
+  teammate?: true;
+}
 export interface Opened { ts: string; url: string; title: string; later: string[] }
 
 export interface Session {
@@ -141,13 +145,15 @@ export function parseTranscript(path: string): Session {
     if (u.name === "Bash") bash.push({ ts: u.ts, command, result: r });
     const taskId = /^Command running in background with ID: (\w+)/.exec(r.text)?.[1];
     const isAgent = u.name === "Agent" || u.name === "Task";
-    const background = Boolean(u.input.run_in_background) || Boolean(taskId) || (isAgent && /^(Async agent launched|Spawned successfully)/.test(r.text));
+    const teammate = isAgent && /^Spawned successfully/.test(r.text);
+    const background = Boolean(u.input.run_in_background) || Boolean(taskId) || teammate || (isAgent && /^Async agent launched/.test(r.text));
     if (background && !finished.has(id) && !(taskId && finished.has(taskId))) {
       const output = /written to: (\S+?)\.? /.exec(r.text)?.[1];
       s.started.push({
         ts: u.ts, kind: isAgent ? "subagent" : "background command",
         what: String(u.input.description ?? u.input.name ?? ""), command: command || String(u.input.prompt ?? ""),
         ...(output ? { output } : {}),
+        ...(teammate ? { teammate: true as const } : {}),
       });
     }
     if (u.name === "Bash" && /\bgh (issue|pr) create\b/.test(command) && !r.error) {
@@ -167,4 +173,12 @@ export function parseTranscript(path: string): Session {
     if (TEST_RE.test(b.command)) { s.lastTest = { command: b.command, output: b.result.text, failed: b.result.error }; break; }
   }
   return s;
+}
+
+/**
+ * Background jobs that will report back with a <task-notification> and have not yet: what the
+ * status line waits on. Teammates are left out, since they never send one.
+ */
+export function pendingJobs(s: Session): number {
+  return s.started.filter((j) => !j.teammate).length;
 }

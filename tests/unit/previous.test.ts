@@ -284,3 +284,56 @@ describe("a late Stop after a clear (its reply wait ends after the new session s
     writeFileSync(join(dir, "panes", "test--p_late.json"), JSON.stringify(p));
   }
 });
+
+describe("recap session-start with a recap over the 9,500-character budget (#25)", () => {
+  const OLD25 = "eeee5555-0000-4000-8000-000000000005";
+  const NEW25 = "ffff6666-0000-4000-8000-000000000006";
+  const PANE = { HERDR_SESSION: "test", HERDR_PANE_ID: "p_25" };
+
+  function setup(note: string): string {
+    const dir = mkdtempSync(join(tmpdir(), "recap-split-"));
+    mkdirSync(join(dir, "panes"), { recursive: true });
+    mkdirSync(join(dir, "sessions"), { recursive: true });
+    const path = join(dir, "sessions", `${OLD25}.md`);
+    writeFileSync(path, note);
+    writeFileSync(join(dir, "panes", "test--p_25.json"), JSON.stringify(record({ sessionId: OLD25, root: OLD25, note: path, at: new Date().toISOString() })));
+    return dir;
+  }
+  function start(dir: string) {
+    const out = spawnSync("bun", [join(import.meta.dir, "../../bin/recap.ts"), "session-start"], {
+      input: JSON.stringify({ session_id: NEW25, source: "clear", transcript_path: "", cwd: "/repo" }),
+      env: { PATH: process.env.PATH ?? "", HOME: dir, RECAP_DIR: dir, CLAUDE_CODE_ENTRYPOINT: "cli", ...PANE },
+      encoding: "utf8",
+    });
+    return JSON.parse(out.stdout || "{}") as { hookSpecificOutput?: { additionalContext?: string } };
+  }
+  const loadLine = (dir: string) => readFileSync(join(dir, "ledger.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((l) => l.event === "load");
+
+  const big = [
+    "# Recap of the previous context", "", "Working directory: /repo. Branch: main.", "",
+    "## Your last 10 messages to the user, oldest first", "",
+    Array.from({ length: 10 }, (_, i) => `[2026-12-16 10:${String(10 + i).padStart(2, "0")}Z] reply ${i}: ${"x".repeat(2500)}`).join("\n\n---\n\n"), "",
+  ].join("\n");
+
+  test("sends at most 9,500 characters, points at the loaded copy, and logs sent, full and split", () => {
+    const dir = setup(big);
+    const ctx = start(dir).hookSpecificOutput?.additionalContext ?? "";
+    expect(ctx.length).toBeLessThanOrEqual(9500);
+    expect(ctx).toContain("reply 9: ");
+    expect(ctx).not.toContain("reply 0: ");
+    expect(ctx.trimEnd().split("\n").at(-1)).toStartWith(`Older detail is in \`${join(dir, "loaded", `${NEW25}.md`)}\`.`);
+    // The pointer's file holds the full recap.
+    expect(readFileSync(join(dir, "loaded", `${NEW25}.md`), "utf8")).toBe(big);
+    expect(loadLine(dir)).toMatchObject({ split: true, sent: ctx.length, chars: big.length });
+    expect(loadLine(dir).full).toBeGreaterThan(10_000);
+  });
+
+  test("a recap under the budget loads whole and logs split false", () => {
+    const small = "# Recap of the previous context\n\nWorking directory: /repo.\n\nfix the status line\n";
+    const dir = setup(small);
+    const ctx = start(dir).hookSpecificOutput?.additionalContext ?? "";
+    expect(ctx.endsWith(small)).toBe(true);
+    expect(ctx).not.toContain("Older detail is in");
+    expect(loadLine(dir)).toMatchObject({ split: false, sent: ctx.length, full: ctx.length, chars: small.length });
+  });
+});

@@ -43,7 +43,9 @@ In a replay of 39 sessions cut at 200k tokens, a blind judge scored continuation
 Triggers, inside herdr panes only:
 
 - **Size:** context at or above 200k tokens. Waits until the turn is over and the pane is not focused, then clears.
-- **Idle:** context between 100k and 200k on the 1-hour cache. Clears 5 minutes before the cache expires.
+- **Idle:** context between 100k and 200k on the 1-hour cache. Clears 5 minutes before the cache expires. If that time has already passed when the turn ends, no trigger is scheduled and the ledger logs `skip idle` with the reason; the `UserPromptSubmit` notice covers a cold cache.
+
+The triggers clear only when `RECAP_AUTOCLEAR=1`. Unset, or set to anything else, they send a herdr notification instead: "Recap ready", with the minutes left before the cache expires, or that it has expired.
 
 A clear is refused, with a herdr notification instead, when the input box holds text (read twice), a background command or subagent has not reported back, the pane is working or blocked, or herdr reports a different session in the pane.
 
@@ -69,7 +71,7 @@ Add the hooks to `~/.claude/settings.json`:
 }
 ```
 
-Automatic clearing is off by default; the triggers notify instead. Turn it on with `RECAP_AUTOCLEAR=1` in the hook environment.
+Automatic clearing is off by default; the triggers notify instead. Turn it on with `RECAP_AUTOCLEAR=1` in the hook environment. Any other value, including `0`, leaves it off.
 
 Optional: the `mods/recap-note` mod shows one line under the prompt after a clear, and `/note` opens the recap in a pane without sending it to the model. Load it with `claude --plugin-dir ~/recap/mods/recap-note` or `CLAUDE_CODE_PLUGIN_DIRS`.
 
@@ -77,7 +79,7 @@ Optional: the `mods/recap-note` mod shows one line under the prompt after a clea
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `RECAP_AUTOCLEAR` | unset | `1` lets the triggers clear. Anything else notifies only. |
+| `RECAP_AUTOCLEAR` | unset | `1` lets the triggers clear. Unset or any other value notifies only. |
 | `RECAP_SIZE` | `200000` | Size trigger, in context tokens. |
 | `RECAP_IDLE_MIN` | `100000` | Smallest context the idle trigger acts on. |
 | `RECAP_DIR` | `~/.cache/recap` | Where recaps, pane records and the ledger are kept. |
@@ -88,6 +90,16 @@ For one release, the old names from skim are still read: each `SKIM_HANDOFF_*` v
 ## Files and privacy
 
 Everything stays on your machine. Under the data directory: `sessions/` holds each session's recap and state, `panes/` maps herdr panes to sessions, `loaded/` holds the recap a cleared session started from, and `ledger.jsonl` records every decision. Recaps contain your conversation text, so treat the directory like your transcripts.
+
+### Ledger
+
+One JSON object per line, with `at` and `event`. A `fire` line's `outcome` says what the trigger did: `cleared`, `notify only`, `user returned` (a turn started or ended after the trigger was scheduled, so it stood down), `input box not empty`, and others. Ledgers written before v1 use two names for `user returned`: `superseded` and `turn in progress`. Count them together, for example:
+
+```sh
+jq -r 'select(.event=="fire") | .outcome | if .=="superseded" or .=="turn in progress" then "user returned" else . end' ledger.jsonl | sort | uniq -c
+```
+
+In code, `outcomeName()` in `src/ledger.ts` does the same mapping.
 
 ## Commands
 

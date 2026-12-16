@@ -8,6 +8,16 @@ Why: when a long session sits idle past the cache lifetime, the next prompt pays
 
 Status: early. It runs on Linux with [herdr](https://herdr.dev) panes. T3 Code, Codex and Antigravity support is planned. The code still uses its working names from the project it came from (`cp-handoff`, `SKIM_HANDOFF_*`, `~/.cache/skim-handoff`); renaming them is the first change.
 
+## Goals
+
+1. **Clear before the cache goes cold.** A long session that sits idle is cleared shortly before its prompt cache expires, and one that grows past the size limit is cleared once the turn ends, so the next prompt starts from a recap of a few thousand tokens instead of re-caching the whole context.
+2. **Work where the agents run.** herdr panes first, then T3 Code threads, then Codex and Antigravity. The recap, the triggers and the loader are shared; each environment gets a small adapter for how it names a session, clears it and shows a message.
+3. **Always show whether the recap is ready.** Before a clear, you can see whether the recap is current, one turn behind, waiting on background work, or missing, and how long the cache has left. After a clear, the new session always says what it loaded, or that it loaded nothing and how to resume the old session.
+4. **Never lose work quietly.** A clear is refused when it would drop something: text in the input box, a turn in progress, background work that has not reported back. A prompt sent to a large session whose cache has already expired can be stopped before it re-caches everything.
+5. **Measure it.** Every decision is logged, so the savings and the cases where it stood down can be counted.
+
+Work is tracked in the [Recap v1 milestone](https://github.com/theaiteam-dev/recap/milestones); [#1](https://github.com/theaiteam-dev/recap/issues/1) is the overview.
+
 ## What the recap holds
 
 Built by a script from the transcript:

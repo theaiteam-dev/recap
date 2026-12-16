@@ -6,7 +6,7 @@ Recap is a set of Claude Code hooks. After every turn it writes a short recap of
 
 Why: when a long session sits idle past the cache lifetime, the next prompt pays to cache the whole context again. Clearing costs nothing until the next prompt, and the recap is a few thousand tokens.
 
-Status: early. It runs on Linux with [herdr](https://herdr.dev) panes. T3 Code, Codex and Antigravity support is planned. The code still uses its working names from the project it came from (`cp-handoff`, `SKIM_HANDOFF_*`, `~/.cache/skim-handoff`); renaming them is the first change.
+Status: early. It runs on Linux with [herdr](https://herdr.dev) panes. T3 Code, Codex and Antigravity support is planned.
 
 ## Goals
 
@@ -62,26 +62,28 @@ Add the hooks to `~/.claude/settings.json`:
 ```json
 {
   "hooks": {
-    "Stop": [{ "hooks": [{ "type": "command", "command": "bun ~/recap/bin/cp-handoff.ts stop" }] }],
-    "SessionStart": [{ "matcher": "clear", "hooks": [{ "type": "command", "command": "bun ~/recap/bin/cp-handoff.ts session-start" }] }],
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "bun ~/recap/bin/cp-handoff.ts prompt" }] }]
+    "Stop": [{ "hooks": [{ "type": "command", "command": "f=~/recap/bin/recap.ts; [ -f \"$f\" ] && bun \"$f\" stop || true" }] }],
+    "SessionStart": [{ "matcher": "clear", "hooks": [{ "type": "command", "command": "f=~/recap/bin/recap.ts; [ -f \"$f\" ] && bun \"$f\" session-start || true" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "f=~/recap/bin/recap.ts; [ -f \"$f\" ] && bun \"$f\" prompt || true" }] }]
   }
 }
 ```
 
-Automatic clearing is off by default; the triggers notify instead. Turn it on with `SKIM_HANDOFF_AUTOCLEAR=1` in the hook environment.
+Automatic clearing is off by default; the triggers notify instead. Turn it on with `RECAP_AUTOCLEAR=1` in the hook environment.
 
-Optional: the `mods/handoff-note` mod shows one line under the prompt after a clear, and `/note` opens the recap in a pane without sending it to the model. Load it with `claude --plugin-dir ~/recap/mods/handoff-note` or `CLAUDE_CODE_PLUGIN_DIRS`.
+Optional: the `mods/recap-note` mod shows one line under the prompt after a clear, and `/note` opens the recap in a pane without sending it to the model. Load it with `claude --plugin-dir ~/recap/mods/recap-note` or `CLAUDE_CODE_PLUGIN_DIRS`.
 
 ## Settings
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SKIM_HANDOFF_AUTOCLEAR` | unset | `1` lets the triggers clear. Anything else notifies only. |
-| `SKIM_HANDOFF_SIZE` | `200000` | Size trigger, in context tokens. |
-| `SKIM_HANDOFF_IDLE_MIN` | `100000` | Smallest context the idle trigger acts on. |
-| `SKIM_HANDOFF_DIR` | `~/.cache/skim-handoff` | Where recaps, pane records and the ledger are kept. |
-| `SKIM_HANDOFF_SPLIT` | unset | `1` assigns each chain of sessions to clear or control, for measuring. |
+| `RECAP_AUTOCLEAR` | unset | `1` lets the triggers clear. Anything else notifies only. |
+| `RECAP_SIZE` | `200000` | Size trigger, in context tokens. |
+| `RECAP_IDLE_MIN` | `100000` | Smallest context the idle trigger acts on. |
+| `RECAP_DIR` | `~/.cache/recap` | Where recaps, pane records and the ledger are kept. |
+| `RECAP_SPLIT` | unset | `1` assigns each chain of sessions to clear or control, for measuring. |
+
+For one release, the old names from skim are still read: each `SKIM_HANDOFF_*` variable is used when its `RECAP_*` name is unset, and `~/.cache/skim-handoff` is used in place when `~/.cache/recap` does not exist and no directory is set.
 
 ## Files and privacy
 
@@ -90,7 +92,7 @@ Everything stays on your machine. Under the data directory: `sessions/` holds ea
 ## Commands
 
 ```sh
-bun bin/cp-handoff.ts note <transcript.jsonl>   # print the recap for any transcript
+bun bin/recap.ts note <transcript.jsonl>   # print the recap for any transcript
 ```
 
 `stop`, `session-start` and `prompt` are the hooks; `fire` is scheduled by the Stop hook.

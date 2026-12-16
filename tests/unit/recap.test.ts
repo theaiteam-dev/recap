@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { boxIsEmpty } from "../../src/handoff/herdr.ts";
-import { buildNote, summaryLine } from "../../src/handoff/note.ts";
-import { parseTranscript } from "../../src/handoff/transcript.ts";
+import { boxIsEmpty } from "../../src/herdr.ts";
+import { buildNote, summaryLine } from "../../src/note.ts";
+import { parseTranscript } from "../../src/transcript.ts";
 
 let clock = 0;
 const at = () => `2026-11-15T10:${String(clock++).padStart(2, "0")}:00.000Z`;
@@ -16,7 +16,7 @@ const use = (id: string, name: string, input: Record<string, unknown>) => ({ typ
 const result = (id: string, content: string, isError = false) => user([{ type: "tool_result", tool_use_id: id, content, is_error: isError }], { promptSource: undefined });
 
 function transcript(entries: unknown[]): string {
-  const path = join(mkdtempSync(join(tmpdir(), "handoff-")), "t.jsonl");
+  const path = join(mkdtempSync(join(tmpdir(), "recap-")), "t.jsonl");
   writeFileSync(path, entries.map((e) => JSON.stringify(e)).join("\n"));
   return path;
 }
@@ -100,7 +100,7 @@ test("the note carries the first request, the last ten user and assistant messag
 });
 
 const RULE = `\x1b[0m\x1b[38;5;244m${"─".repeat(60)}\x1b[0m\r`;
-const screenWith = (box: string[]) => ["● some reply\r", RULE, ...box, RULE, "  [skim] status line\r", "  ⏵⏵ bypass permissions on"].join("\n");
+const screenWith = (box: string[]) => ["● some reply\r", RULE, ...box, RULE, "  [mod] status line\r", "  ⏵⏵ bypass permissions on"].join("\n");
 
 test("the input box reads as empty only with nothing or a dim placeholder after the prompt mark", () => {
   expect(boxIsEmpty(screenWith(["❯ \r"]))).toBe(true);

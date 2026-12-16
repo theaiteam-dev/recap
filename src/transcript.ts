@@ -1,4 +1,4 @@
-// Reads a Claude Code transcript (JSONL) into the parts the handoff note and
+// Reads a Claude Code transcript (JSONL) into the parts the recap and
 // the clear triggers need. No model call anywhere in this module.
 import { readFileSync } from "node:fs";
 

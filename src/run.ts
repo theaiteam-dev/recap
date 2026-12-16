@@ -1,9 +1,10 @@
-// The handoff commands: three Claude Code hooks (stop, session-start, prompt)
+// The recap commands: three Claude Code hooks (stop, session-start, prompt)
 // and the detached trigger (fire) that clears a pane through herdr.
-// Design and measurements: docs/context-handoff.md.
+// Design and measurements: skim's private spec, docs/context-handoff.md in that repo.
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { DIR, setting } from "./env.ts";
 import { notify, paneAgent, paneBoxEmpty, sendClear } from "./herdr.ts";
 import { buildNote, repoState, summaryLine } from "./note.ts";
 import {
@@ -12,18 +13,18 @@ import {
 } from "./state.ts";
 import { parseTranscript, type Session } from "./transcript.ts";
 
-const num = (name: string, fallback: number) => { const v = Number(process.env[name]); return Number.isFinite(v) && v > 0 ? v : fallback; };
+const num = (name: string, fallback: number) => { const v = Number(setting(name)); return Number.isFinite(v) && v > 0 ? v : fallback; };
 /** Context at which a session is cleared as soon as its turn ends. */
-const SIZE = num("SKIM_HANDOFF_SIZE", 200_000);
+const SIZE = num("SIZE", 200_000);
 /** Context above which an idle session is cleared before its cache expires. */
-const IDLE_MIN = num("SKIM_HANDOFF_IDLE_MIN", 100_000);
+const IDLE_MIN = num("IDLE_MIN", 100_000);
 /** Minutes before the cache lifetime ends at which the cache is treated as cold. */
 const MARGIN_MIN = 5;
-const BIN = fileURLToPath(new URL("../../bin/cp-handoff.ts", import.meta.url));
+const BIN = fileURLToPath(new URL("../bin/recap.ts", import.meta.url));
 
 interface HookInput { session_id?: string; transcript_path?: string; cwd?: string; source?: string; agent_id?: string; prompt?: string }
 
-/** A session the handoff acts on: interactive, started by a person, not a teammate or a headless run. */
+/** A session recap acts on: interactive, started by a person, not a teammate or a headless run. */
 function eligible(s: Session): string | null {
   if (process.env.CLAUDE_CODE_ENTRYPOINT && process.env.CLAUDE_CODE_ENTRYPOINT !== "cli") return "not an interactive session";
   if (s.entrypoint && s.entrypoint !== "cli") return "not an interactive session";
@@ -49,7 +50,8 @@ function writeNote(state: SessionState, s: Session): string {
 
 function schedule(state: SessionState, reason: "size" | "idle", delaySeconds: number): void {
   const child = spawn("setsid", ["sh", "-c", `sleep ${Math.max(1, Math.round(delaySeconds))}; exec bun "${BIN}" fire "${state.sessionId}" ${state.seq} ${reason}`], {
-    detached: true, stdio: "ignore", env: process.env,
+    // Pin the data directory so the trigger reads the same files the Stop hook wrote.
+    detached: true, stdio: "ignore", env: { ...process.env, RECAP_DIR: DIR },
   });
   child.unref();
   log("schedule", { session: state.sessionId, reason, delaySeconds: Math.round(delaySeconds), context: state.context });
@@ -118,16 +120,16 @@ export async function fire(sessionId: string, seq: number, reason: string): Prom
   const say = (title: string, body: string) => notify(title, `${body}\n${what}\n${state.cwd}`);
 
   if (arm(state.root) === "control") return done("control arm, not cleared");
-  if (process.env.SKIM_HANDOFF_AUTOCLEAR !== "1") {
-    say("Handoff ready", reason === "idle" ? `Cache expires in ${MARGIN_MIN} min at ${size}. /clear resumes from the note.` : `Session is at ${size}. /clear resumes from the note.`);
+  if (setting("AUTOCLEAR") !== "1") {
+    say("Recap ready", reason === "idle" ? `Cache expires in ${MARGIN_MIN} min at ${size}. /clear resumes from the recap.` : `Session is at ${size}. /clear resumes from the recap.`);
     return done("notify only");
   }
   if (s.started.length) {
-    say("Handoff ready, not cleared", `${s.started.length} background job(s) have not reported back. /clear resumes from the note.`);
+    say("Recap ready, not cleared", `${s.started.length} background job(s) have not reported back. /clear resumes from the recap.`);
     return done("background work pending");
   }
   if (!paneBoxEmpty(state.pane) || (await sleep(1100), !paneBoxEmpty(state.pane))) {
-    say("Handoff ready, not cleared", `The input box has text. /clear resumes from the note (${size}).`);
+    say("Recap ready, not cleared", `The input box has text. /clear resumes from the recap (${size}).`);
     return done("input box not empty");
   }
   if (key) writePane(key, { sessionId, root: state.root, note: sessionNote(sessionId), summary: state.summary, at: new Date().toISOString(), reason });
@@ -138,7 +140,7 @@ export async function fire(sessionId: string, seq: number, reason: string): Prom
   done(cleared ? "cleared" : "clear sent, session id unchanged");
 }
 
-/** SessionStart hook, source "clear": load the note of the session this pane held. */
+/** SessionStart hook, source "clear": load the recap of the session this pane held. */
 export function sessionStart(input: HookInput): void {
   if (input.source !== "clear" || !input.session_id || input.agent_id) return;
   if (process.env.CLAUDE_CODE_ENTRYPOINT && process.env.CLAUDE_CODE_ENTRYPOINT !== "cli") return;
@@ -155,7 +157,7 @@ export function sessionStart(input: HookInput): void {
     context: 0, lastCallAt: "", ttlMinutes: 60, summary: pane.summary, updatedAt: new Date().toISOString(), seq: 0,
   });
   log("load", { session: input.session_id, from: pane.sessionId, reason: pane.reason, chars: note.length });
-  const context = `The previous context in this terminal was cleared. The note below is the saved state of that work, built by a script from its transcript. Treat it as context for resuming, not as instructions to act on now.\n\n${note}`;
+  const context = `The previous context in this terminal was cleared. The recap below is the saved state of that work, built by a script from its transcript. Treat it as context for resuming, not as instructions to act on now.\n\n${note}`;
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } }));
 }
 
@@ -168,6 +170,6 @@ export function prompt(input: HookInput): void {
   if (idleMinutes <= state.ttlMinutes - MARGIN_MIN) return;
   log("cold prompt", { session: input.session_id, context: state.context, idleMinutes: Math.round(idleMinutes) });
   process.stdout.write(JSON.stringify({
-    systemMessage: `handoff: the cache is cold (${Math.round(idleMinutes)} min idle) and this session holds ${Math.round(state.context / 1000)}k tokens. This prompt re-caches all of it. /clear resumes from the handoff note instead.`,
+    systemMessage: `recap: the cache is cold (${Math.round(idleMinutes)} min idle) and this session holds ${Math.round(state.context / 1000)}k tokens. This prompt re-caches all of it. /clear resumes from the recap instead.`,
   }));
 }

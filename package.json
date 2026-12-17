@@ -10,7 +10,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "bun test tests/unit",
+    "test": "bun test --timeout 30000 tests/unit",
     "check": "bun run typecheck && bun run test"
   },
   "devDependencies": {

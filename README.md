@@ -29,8 +29,15 @@ Built by a script from the transcript:
 - background commands and subagents that never reported back
 - issues and pull requests the session opened
 - the last ten assistant messages, each clipped at 3,000 characters, 32,000 in total
+- last, when the session started from a recap: that recap, under "Carried from earlier sessions" (see below)
 
 In a replay of 39 sessions cut at 200k tokens, a blind judge scored continuations that started from this note the same as continuations with the full context. A two-pass model summary scored no better and was the only form that introduced wrong facts.
+
+### Carried from earlier sessions
+
+A session that started from a recap ends its own recap with that recap ([#28](https://github.com/theaiteam-dev/recap/issues/28)), so a fact survives more than one clear: session C loads B's recap, which still holds A's. The section's heading says how to read it: `## Carried from earlier sessions (older: where a newer message above says otherwise, the newer one holds)`. Recap does not look for conflicting values itself.
+
+The section holds one block per earlier session, newest first, each headed `### Carried session <id>, ended <time>`. A loaded recap's own carried blocks come along, up to 3 sessions back. Whole blocks are dropped, oldest first, until the section is 20,000 characters or less. A newest block over 20,000 characters on its own is shortened the way a long recap is (below) and ends with a line naming its full copy in `loaded/`. The block's text comes from `loaded/<session>.md`, the exact recap the session started from. The ledger's `stop` line records `carried_hops` (blocks) and `carried_chars` (the section's length), both 0 when the session loaded nothing.
 
 ### Long recaps
 
@@ -39,7 +46,8 @@ Claude Code caps a hook's `additionalContext` at 10,000 characters. Over that, i
 1. the header: working directory, branch, transcript path and the first request;
 2. the state: `git status` and unpushed commits, the last test or build, work not reported finished, files edited, and issues and pull requests opened;
 3. the newest messages, user and assistant, working back in time and shown oldest first in one section. Whole messages are kept or left out; only a newest message that does not fit on its own is clipped;
-4. the files read, if there is room.
+4. the files read, if there is room;
+5. the blocks carried from earlier sessions, newest first, whole blocks only, while they fit, under the section's heading. An older block never goes in without the newer ones. The last line names each block left out by session and end time ("carried session <id> (ended 2026-12-16 10:05Z)"); the full recap always holds them.
 
 The last line names the full recap, `loaded/<new session>.md` under the data directory, and the time of the newest message left out: "Older detail is in `<path>`. Read it if you need anything from 2026-12-16 10:17Z or earlier." A recap that fits is sent whole, unchanged.
 
@@ -206,6 +214,8 @@ bun run check
 ```
 
 Every test file imports `tests/setup.ts` first. It points `RECAP_DIR` at a temporary directory, stubs the herdr and `t3` CLIs, and drops inherited `RECAP_*`, `HERDR_*`, `T3CODE_*` and `CLAUDE_CODE_ENTRYPOINT` variables, so a test run from any directory or from inside a T3 thread never touches live data or a real thread.
+
+`bun run test` sets a 30-second per-test timeout. Some tests start a dozen bun processes in turn (the hooks, the `t3` stub), and on a loaded machine each start can take a second or more, past bun's default of 5 seconds. Tests that measure time assert their own limits.
 
 ## License
 

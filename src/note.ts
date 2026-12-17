@@ -4,6 +4,12 @@
 import { spawnSync } from "node:child_process";
 import type { Session } from "./transcript.ts";
 
+/**
+ * Heading of the last section of a recap: the recap the session was loaded with, carried forward
+ * (#28, src/carry.ts). The label in parentheses is the whole rule for values a newer message changed.
+ */
+export const CARRY_HEADING = "## Carried from earlier sessions (older: where a newer message above says otherwise, the newer one holds)";
+
 export const USER_MESSAGES = 10;
 export const ASSISTANT_MESSAGES = 10;
 const USER_CLIP = 1200;

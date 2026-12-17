@@ -17,6 +17,33 @@ export function t3StatePath(env: NodeJS.ProcessEnv = process.env, home = env.HOM
   return join(env.T3CODE_HOME || join(home, ".t3"), "userdata", "statev2.sqlite");
 }
 
+export type OwnSession = { own: true } | { own: false; why: string };
+
+/**
+ * Whether T3 started `sessionId` for the thread. T3 opens each Claude session of a thread with a
+ * session id it chose (the SDK's sessionId option) and stores it as a provider thread's
+ * nativeThreadRef.nativeId; after a /clear in a live session it stores the new id there once the
+ * session reports it, which is after SessionStart but before the turn's Stop (measured on T3 0.1.16).
+ * A session no row of the thread names was started by something else, such as a `claude -p` run from
+ * the agent's shell, which inherits CLAUDE_CODE_ENTRYPOINT and T3CODE_THREAD_ID. Fails closed.
+ */
+export function t3Session(threadId: string, sessionId: string, path: string): OwnSession {
+  if (!threadId || !sessionId) return { own: false, why: "not the thread's own session" };
+  if (!existsSync(path)) return { own: false, why: "t3 state unreadable" };
+  let db: Database | undefined;
+  try {
+    db = new Database(path, { readonly: true });
+    const row = db.query<{ n: number }, [string, string]>(
+      "SELECT 1 AS n FROM orchestration_v2_projection_provider_threads WHERE thread_id = ? AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ? LIMIT 1",
+    ).get(threadId, sessionId);
+    return row ? { own: true } : { own: false, why: "not the thread's own session" };
+  } catch {
+    return { own: false, why: "t3 state unreadable" };
+  } finally {
+    db?.close();
+  }
+}
+
 interface RunRow { run_id: string; payload_json: string }
 interface MessageRow { payload_json: string }
 

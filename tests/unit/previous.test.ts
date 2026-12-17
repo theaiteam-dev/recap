@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clearedFrom, clearMessage, clearOutcome, findPrevious, recapTime, recordReady, skippedWhy, type Previous } from "../../src/previous.ts";
 import { sessionNote, write, writePane } from "../../src/state.ts";
+import { t3State } from "../fixtures/t3-state.ts";
 
 const OLD = "aaaa1111-0000-4000-8000-000000000001";
 const NEW = "bbbb2222-0000-4000-8000-000000000002";
@@ -187,6 +188,7 @@ describe("recap session-start (the hook, run as a command)", () => {
     const thread = "mcp:recap-test-thread";
     const record = join(dir, "panes", "t3--mcp_recap-test-thread.json");
     writeFileSync(record, readFileSync(paneFile(dir), "utf8"));
+    t3State(dir, thread, [{ ordinal: 1, status: "running" }], [OLD]); // the cleared session is the thread's own (HOME is dir)
     const out = run(dir, NEW, { CLAUDE_CODE_ENTRYPOINT: "t3-code", T3CODE_THREAD_ID: thread, HERDR_SESSION: "test", HERDR_PANE_ID: "p_9" });
     expect(out.systemMessage).toMatch(/^Loaded recap from \d\d:\d\d: fix the status line$/);
     expect(out.hookSpecificOutput?.additionalContext).toContain("# Recap");

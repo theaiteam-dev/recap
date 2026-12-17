@@ -125,8 +125,8 @@ function schedule(state: SessionState, reason: "size" | "idle", delaySeconds: nu
   return child.pid ?? 0;
 }
 
-/** How long the Stop hook itself waits for the turn's reply to reach the transcript. */
-const REPLY_WAIT_MS = 1800;
+/** How long the Stop hook itself waits for the turn's reply to reach the transcript. RECAP_REPLY_WAIT_MS: test only. */
+const replyWaitMs = () => num("REPLY_WAIT_MS", 1800);
 /** How long the late Stop (stopLate) waits for a reply the hook did not see. RECAP_STALE_WAIT_MS: test only. */
 const staleWaitMs = () => num("STALE_WAIT_MS", 30_000);
 
@@ -166,16 +166,29 @@ export async function stop(input: HookInput): Promise<void> {
   if (!input.session_id || !input.transcript_path || input.agent_id || !existsSync(input.transcript_path)) return;
   const hookAt = new Date().toISOString();
   let s = parseTranscript(input.transcript_path);
-  for (let i = 0; i < REPLY_WAIT_MS / 300 && !replied(s); i++) { await sleep(300); s = parseTranscript(input.transcript_path); }
+  const waitMs = replyWaitMs();
+  for (let waited = 0; waited < waitMs && !replied(s); waited += 300) { await sleep(Math.min(300, waitMs - waited)); s = parseTranscript(input.transcript_path); }
   if (!mayAct(input, s)) return;
   if (!replied(s)) {
-    const late: LateStop = { input, askedAt: s.typed[s.typed.length - 1]?.ts ?? "", hookAt, seq: readSession(input.session_id)?.seq ?? 0 };
-    const child = spawn("bun", [BIN, "stop-late", JSON.stringify(late)], {
-      // Pin the data directory so the late Stop reads and writes the files this hook would have.
-      detached: true, stdio: "ignore", env: { ...process.env, RECAP_DIR: DIR },
-    });
-    child.unref();
-    log("stale read", { session: input.session_id, lastCallAt: s.lastCallAt, context: s.context, waitedMs: REPLY_WAIT_MS, latePid: child.pid ?? 0 });
+    // Only the fields the late Stop reads go on its command line. Claude Code's full Stop payload can
+    // carry the final reply (last_assistant_message), and Linux caps one argument at 128 KB.
+    const { session_id, transcript_path, cwd, agent_id } = input;
+    const late: LateStop = {
+      input: { session_id, transcript_path, ...(cwd !== undefined ? { cwd } : {}), ...(agent_id !== undefined ? { agent_id } : {}) }, askedAt: s.typed[s.typed.length - 1]?.ts ?? "", hookAt,
+      seq: readSession(input.session_id)?.seq ?? 0,
+    };
+    const stale = { session: input.session_id, lastCallAt: s.lastCallAt, context: s.context, waitedMs: waitMs };
+    try {
+      const child = spawn("bun", [BIN, "stop-late", JSON.stringify(late)], {
+        // Pin the data directory so the late Stop reads and writes the files this hook would have.
+        detached: true, stdio: "ignore", env: { ...process.env, RECAP_DIR: DIR },
+      });
+      child.on("error", (error) => log("error", { command: "stop-late", session: input.session_id, message: error.message }));
+      child.unref();
+      log("stale read", { ...stale, latePid: child.pid ?? 0 });
+    } catch (error) {
+      log("stale read", { ...stale, latePid: 0, spawnError: error instanceof Error ? error.message : String(error) });
+    }
     return;
   }
   finishStop(input, s, s.lastCallAt);

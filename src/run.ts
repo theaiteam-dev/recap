@@ -177,6 +177,8 @@ export async function stop(input: HookInput): Promise<void> {
       input: { session_id, transcript_path, ...(cwd !== undefined ? { cwd } : {}), ...(agent_id !== undefined ? { agent_id } : {}) }, askedAt: s.typed[s.typed.length - 1]?.ts ?? "", hookAt,
       seq: readSession(input.session_id)?.seq ?? 0,
     };
+    // A turn ended, so the previous turn's trigger is cancelled now, not when the late Stop finishes.
+    cancelTrigger(readSession(input.session_id));
     const stale = { session: input.session_id, lastCallAt: s.lastCallAt, context: s.context, waitedMs: waitMs };
     try {
       const child = spawn("bun", [BIN, "stop-late", JSON.stringify(late)], {
@@ -217,11 +219,15 @@ export async function stopLate(late: LateStop): Promise<void> {
   log("stale reread", { ...base, outcome: landed ? "reply landed" : "reply never landed", lastCallAt: s.lastCallAt, context: s.context });
   // The same checks as the hook (#29's own-session check included), in case the session changed meanwhile.
   if (!mayAct(input, s)) return;
-  finishStop(input, s, landed ? s.lastCallAt : hookAt, true);
+  finishStop(input, s, landed ? s.lastCallAt : hookAt, hookAt);
 }
 
-/** The Stop hook's work once the transcript is read: recap, state, record, `stop` line and trigger. */
-function finishStop(input: HookInput, s: Session, lastCallAt: string, late = false): void {
+/**
+ * The Stop hook's work once the transcript is read: recap, state, record, `stop` line and trigger.
+ * `lateFrom`: set by the late Stop to the time its hook ran.
+ */
+function finishStop(input: HookInput, s: Session, lastCallAt: string, lateFrom = ""): void {
+  const late = Boolean(lateFrom);
   const prev = readSession(input.session_id!);
   const state: SessionState = {
     sessionId: input.session_id!, root: prev?.root ?? input.session_id!, transcript: input.transcript_path!,
@@ -236,9 +242,13 @@ function finishStop(input: HookInput, s: Session, lastCallAt: string, late = fal
   const held = key ? readPane(key) : null;
   // A late Stop (its reply wait ended after a clear) neither writes the record nor arms a trigger:
   // the pane or thread now holds a later session, which a trigger of this one must not clear.
-  const later = Boolean(key) && heldByLaterSession(held, state.sessionId, state.root);
+  // A late Stop also leaves a record another session wrote after its hook ran: after a clear, that
+  // session's own Stop rewrites the record with reason "manual", which heldByLaterSession does not see.
+  const later = Boolean(key) && (heldByLaterSession(held, state.sessionId, state.root)
+    || (late && held !== null && held.sessionId !== state.sessionId && held.at > lateFrom));
   if (later) {
-    log("keep record", { session: state.sessionId, holder: held!.sessionId, why: "a clear already started a later session here" });
+    const why = heldByLaterSession(held, state.sessionId, state.root) ? "a clear already started a later session here" : "another session wrote the record after this Stop's hook ran";
+    log("keep record", { session: state.sessionId, holder: held!.sessionId, why });
   } else if (key) {
     writePane(key, { sessionId: state.sessionId, root: state.root, note: sessionNote(state.sessionId), summary: state.summary, at: state.updatedAt, reason: "manual" });
   }

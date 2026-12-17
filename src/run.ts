@@ -29,8 +29,8 @@ const IDLE_MIN = num("IDLE_MIN", 100_000);
 const IDLE_DELAY_S = num("IDLE_DELAY_S", 0);
 /** Minutes after the turn at which a T3 thread's size trigger fires. T3 gives no focus signal, so this leaves time to read the reply. */
 const T3_SIZE_DELAY_MIN = num("T3_SIZE_DELAY_MIN", 10);
-/** How long the Stop hook waits for `t3 thread show` when it arms a T3 clear (measured: about 0.3 s). */
-const STOP_T3_TIMEOUT_MS = 1500;
+/** How long the Stop hook waits for `t3 thread show` when it arms a T3 clear (measured: about 0.3 s). RECAP_STOP_T3_TIMEOUT_MS: test only. */
+const stopT3TimeoutMs = () => num("STOP_T3_TIMEOUT_MS", 1500);
 const BIN = fileURLToPath(new URL("../bin/recap.ts", import.meta.url));
 
 /** `source`: SessionStart's start reason ("clear", ...), or UserPromptSubmit's author ("user", "system", "loop_wakeup", "schedule_wakeup", "sdk", ...). */
@@ -185,7 +185,7 @@ export async function stop(input: HookInput): Promise<void> {
   // Only an armed T3 clear reads the thread (its run count, compared when the trigger fires); in
   // notify-only mode nothing calls t3. The read is capped so a slow t3 cannot hold up the end of the turn.
   if (state.thread && process.env.RECAP_AUTOCLEAR === "1") {
-    const r = readThread(state.thread, STOP_T3_TIMEOUT_MS);
+    const r = readThread(state.thread, stopT3TimeoutMs());
     if (!r.status) {
       log("skip arm", { session: state.sessionId, thread: state.thread, why: r.timedOut ? "t3 thread show timed out" : "thread not readable" });
       return;

@@ -215,6 +215,8 @@ bun run check
 
 Every test file imports `tests/setup.ts` first. It points `RECAP_DIR` at a temporary directory, stubs the herdr and `t3` CLIs, and drops inherited `RECAP_*`, `HERDR_*`, `T3CODE_*` and `CLAUDE_CODE_ENTRYPOINT` variables, so a test run from any directory or from inside a T3 thread never touches live data or a real thread.
 
+`bun run test` sets a 30-second per-test timeout. Some tests start a dozen bun processes in turn (the hooks, the `t3` stub), and on a loaded machine each start can take a second or more, past bun's default of 5 seconds. Tests that measure time assert their own limits.
+
 ## License
 
 MIT

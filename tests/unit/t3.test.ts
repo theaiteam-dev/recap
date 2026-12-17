@@ -190,7 +190,7 @@ function own(...ids: string[]): void {
 }
 beforeEach(() => {
   stubLog = join(tmp(), "calls.log");
-  for (const k of ["T3CODE_HOME", "T3CODE_THREAD_ID", "RECAP_AUTOCLEAR", "T3_STUB_LOG", "T3_STUB_SHOW", "T3_STUB_NEW_SESSION", "T3_STUB_NEW_TRANSCRIPT", "T3_STUB_SLEEP_MS", "HERDR_PANE_ID", "HERDR_SESSION", "CLAUDE_CODE_ENTRYPOINT"]) saved[k] = process.env[k];
+  for (const k of ["T3CODE_HOME", "T3CODE_THREAD_ID", "RECAP_AUTOCLEAR", "RECAP_STOP_T3_TIMEOUT_MS", "T3_STUB_LOG", "T3_STUB_SHOW", "T3_STUB_NEW_SESSION", "T3_STUB_NEW_TRANSCRIPT", "T3_STUB_SLEEP_MS", "HERDR_PANE_ID", "HERDR_SESSION", "CLAUDE_CODE_ENTRYPOINT"]) saved[k] = process.env[k];
   process.env.T3_STUB_LOG = stubLog;
   process.env.T3CODE_THREAD_ID = THREAD;
   delete process.env.RECAP_AUTOCLEAR;
@@ -456,6 +456,8 @@ test("the Stop hook in notify-only mode makes no t3 call and records no run coun
 
 test("the Stop hook with auto-clear records the run count from one t3 read", async () => {
   process.env.RECAP_AUTOCLEAR = "1";
+  // The stub is a bun script; on a loaded machine its start alone can pass the 1.5 s cap, which the next test covers.
+  process.env.RECAP_STOP_T3_TIMEOUT_MS = "20000";
   show({ runCount: 4 });
   const state = await stopT3(`stop-armed-${process.pid}`);
   expect(calls()).toEqual([["thread", "show", THREAD, "--json", "--messages", "0"]]);

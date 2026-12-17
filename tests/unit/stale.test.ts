@@ -1,10 +1,10 @@
 import "../setup.ts"; // first: isolates the test from live data and real CLIs, from any directory
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stop } from "../../src/run.ts";
-import { DIR, loadedNote, readSession, sessionNote, write, writeLoaded } from "../../src/state.ts";
+import { DIR, loadedNote, paneKey, readPane, readSession, sessionNote, write, writeLoaded, writePane } from "../../src/state.ts";
 import { t3State } from "../fixtures/t3-state.ts";
 
 // #14: the Stop hook can run before the turn's reply is on disk. It then leaves the turn to a
@@ -49,7 +49,7 @@ const saved: Record<string, string | undefined> = {};
 // The hook's own wait is 1.8 s in use; a short one keeps these tests quick.
 const REPLY_WAIT_MS = 300;
 beforeEach(() => {
-  for (const k of ["RECAP_REPLY_WAIT_MS", "RECAP_STALE_WAIT_MS", "T3CODE_HOME", "T3CODE_THREAD_ID", "CLAUDE_CODE_ENTRYPOINT"]) saved[k] = process.env[k];
+  for (const k of ["RECAP_REPLY_WAIT_MS", "RECAP_STALE_WAIT_MS", "T3CODE_HOME", "T3CODE_THREAD_ID", "CLAUDE_CODE_ENTRYPOINT", "HERDR_PANE_ID", "HERDR_SESSION"]) saved[k] = process.env[k];
   process.env.RECAP_REPLY_WAIT_MS = String(REPLY_WAIT_MS);
 });
 afterEach(() => { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
@@ -155,4 +155,49 @@ test("a Stop payload with a long final reply still gets a late Stop: only the fi
   const stops = await until(id, "stop", 2);
   expect(stops[1]).toMatchObject({ context: 186_238, late: true });
   expect(events(id, "error")).toHaveLength(0);
+});
+
+// ---------- in a herdr pane ----------
+
+const triggers: number[] = [];
+afterAll(() => { for (const pid of triggers) { try { process.kill(-pid, "SIGTERM"); } catch { /* gone */ } } });
+const inPane = (pane: string) => { process.env.HERDR_SESSION = "stale-test"; process.env.HERDR_PANE_ID = pane; };
+
+test("a late Stop leaves a pane record that a later session wrote after its hook ran, also once that session's Stop made it manual", async () => {
+  inPane(`p-later-${process.pid}`);
+  const id = `stale-pane-${process.pid}`;
+  const { path } = await secondTurnUnanswered(id);
+  const key = paneKey();
+  expect(readPane(key)).toMatchObject({ sessionId: id, reason: "manual" });
+  await stop({ session_id: id, transcript_path: path, cwd: tmp() });
+  // The user clears into B and B's first turn ends before A's reply lands.
+  writePane(key, { sessionId: "session-b", root: id, note: sessionNote("session-b"), summary: "", at: iso(), reason: "manual" });
+  append(path, reply("second answer", iso(), 50_000));
+  await until(id, "stop", 2);
+  expect(readPane(key)).toMatchObject({ sessionId: "session-b" });
+  expect(events(id, "keep record")[0]).toMatchObject({ holder: "session-b", why: "another session wrote the record after this Stop's hook ran" });
+  // Its recap and state are still written.
+  expect(readSession(id)).toMatchObject({ context: 50_000, seq: 2 });
+});
+
+test("the hook cancels the previous turn's sleeping trigger on the stale path, before the late Stop runs", async () => {
+  inPane(`p-cancel-${process.pid}`);
+  const id = `stale-cancel-${process.pid}`;
+  // 150k on a warm 1-hour cache: the first Stop schedules an idle trigger about 55 minutes out.
+  const path = join(tmp(), "t.jsonl");
+  writeFileSync(path, [typed("first question", iso(10_000)), reply("first answer", iso(5000), 150_000)].map((e) => JSON.stringify(e)).join("\n"));
+  await stop({ session_id: id, transcript_path: path, cwd: tmp() });
+  const first = readSession(id)!;
+  expect(first.trigger).toMatchObject({ reason: "idle" });
+  triggers.push(first.trigger!.pid);
+  process.env.RECAP_STALE_WAIT_MS = "20000";
+  append(path, typed("second question", iso()));
+  await stop({ session_id: id, transcript_path: path, cwd: tmp() });
+  expect(events(id, "stale read")).toHaveLength(1);
+  expect(events(id, "fire")).toEqual([expect.objectContaining({ outcome: "user returned", cancelled: true })]);
+  // Let the late Stop finish; its trigger is cleaned up after the file.
+  append(path, reply("second answer", iso(), 150_000));
+  await until(id, "stop", 2);
+  const second = readSession(id)!;
+  if (second.trigger) triggers.push(second.trigger.pid);
 });

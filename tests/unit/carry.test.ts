@@ -150,8 +150,47 @@ describe("fitRecap with a carried section", () => {
     expect(out.context).not.toContain(CARRY_HEADING);
     const pointer = out.context.trimEnd().split("\n").at(-1)!;
     expect(pointer).toContain(`\`${PATH}\``);
-    expect(pointer).toContain("Carried from earlier sessions");
-    expect(pointer).not.toContain("the newer one holds"); // the pointer names the section, not its label
+    expect(pointer).toContain(`carried session ${id(1)} (ended 2026-12-16 10:05Z)`);
+    expect(pointer).not.toContain("the newer one holds"); // the pointer names the block, not the heading's label
+  });
+
+  // Each carried block is its own item, newest first, whole blocks only (Viv's review of #30).
+  /** The carried section of a chain: block i (newest first) from session ids[i], ending at 10:0i, about sizes[i] characters. */
+  const section = (sizes: number[]) => `${CARRY_HEADING}\n\n${sizes.map((n, i) =>
+    `### Carried session ${id(i + 1)}, ended 2026-12-16 10:0${i}Z\n\nfact from block ${i + 1}: ${"b".repeat(n)}`).join("\n\n")}\n`;
+  /** An own recap of about 6,000 characters whose replies are each about 2,950: the newest two fit inline, the third does not. */
+  const ownOf6k = own(30, "now", Array.from({ length: 3 }, (_, i) => `reply ${i}: ${"r".repeat(2940)}`));
+  const pointerOf = (context: string) => context.trimEnd().split("\n").at(-1)!;
+
+  test("split: two small carried blocks both go inline, under the heading, after an own message left out", () => {
+    const out = fitRecap(PREAMBLE, `${ownOf6k.trimEnd()}\n\n${section([1200, 1200])}`, PATH);
+    expect(out.split).toBe(true);
+    expect(out.context.length).toBeLessThanOrEqual(BUDGET);
+    expect(out.context).not.toContain("reply 0: "); // the oldest own reply did not fit
+    expect(out.context).toContain("fact from block 1");
+    expect(out.context).toContain("fact from block 2");
+    expect(out.context.indexOf("fact from block 1")).toBeLessThan(out.context.indexOf("fact from block 2"));
+    expect(out.context.match(new RegExp(CARRY_HEADING.replace(/[()]/g, "\\$&"), "g"))).toHaveLength(1);
+    expect(pointerOf(out.context)).not.toContain("carried session");
+  });
+
+  test("split: a newer block of about 2k goes inline and an older one of about 5k is named in the pointer", () => {
+    const mine = own(30, "now", Array.from({ length: 2 }, (_, i) => `reply ${i}: ${"r".repeat(2940)}`));
+    const out = fitRecap(PREAMBLE, `${mine.trimEnd()}\n\n${section([2000, 5000])}`, PATH);
+    expect(out.split).toBe(true);
+    expect(out.context.length).toBeLessThanOrEqual(BUDGET);
+    expect(out.context).toContain("reply 1: ");
+    expect(out.context).toContain("fact from block 1");
+    expect(out.context).not.toContain("fact from block 2");
+    expect(pointerOf(out.context)).toContain(`sections left out here: carried session ${id(2)} (ended 2026-12-16 10:01Z)`);
+    expect(pointerOf(out.context)).not.toContain(id(1));
+  });
+
+  test("split: an older block never goes inline without the newer one", () => {
+    const mine = own(30, "now", Array.from({ length: 2 }, (_, i) => `reply ${i}: ${"r".repeat(2940)}`));
+    const out = fitRecap(PREAMBLE, `${mine.trimEnd()}\n\n${section([5000, 500])}`, PATH);
+    expect(out.context).not.toContain(CARRY_HEADING);
+    expect(pointerOf(out.context)).toContain(`carried session ${id(1)} (ended 2026-12-16 10:00Z); carried session ${id(2)} (ended 2026-12-16 10:01Z)`);
   });
 
   test("messages inside carried blocks are not taken for this session's messages", () => {

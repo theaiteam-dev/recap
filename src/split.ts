@@ -5,10 +5,23 @@
 // itself, in this order: the header (working directory, branch, transcript, first request), the
 // session state (git, last test or build, files edited, work not reported finished, issues and
 // pull requests opened), then the newest messages, working back in time, then the files read, then
-// the section carried from earlier sessions (#28), which goes inline only if there is room.
+// the blocks carried from earlier sessions (#28), newest first, whole blocks only, while they fit.
 // A last line points at the full recap and says how far back the left-out messages start.
 
 import { CARRY_HEADING } from "./note.ts";
+
+/** The label line of a block in the carried section (src/carry.ts): the session it came from and when it ended. */
+export const CARRIED_BLOCK = /^### Carried session (\S+), ended (.+)$/;
+
+/** The blocks of a carried section's body (the text after its heading), each starting with its label line. */
+export function carriedBlocks(body: string): string[] {
+  const blocks: string[][] = [];
+  for (const line of body.split("\n")) {
+    if (CARRIED_BLOCK.test(line)) blocks.push([]);
+    blocks[blocks.length - 1]?.push(line);
+  }
+  return blocks.map((b) => b.join("\n").trim());
+}
 
 /** The most characters sent: under the 10,000 cap with room to spare. */
 export const BUDGET = 9500;
@@ -93,11 +106,17 @@ function renderMessages(kept: Message[]): string {
   return `## The most recent messages, oldest first\n\n${items.join("\n\n---\n\n")}\n`;
 }
 
-function pointer(path: string, leftOutFrom: string | undefined, leftOutSections: string[]): string {
+/** `leftOut`: names of the sections and carried blocks left out, as the pointer line gives them. */
+function pointer(path: string, leftOutFrom: string | undefined, leftOut: string[]): string {
   const from = leftOutFrom ? ` Read it if you need anything from ${leftOutFrom} or earlier` : " Read it if you need more detail";
-  const name = (h: string) => (h === CARRY_HEADING ? "Carried from earlier sessions" : h.replace(/^## /, ""));
-  const secs = leftOutSections.length ? `, or the sections left out here: ${leftOutSections.map(name).join("; ")}` : "";
+  const secs = leftOut.length ? `, or the sections left out here: ${leftOut.join("; ")}` : "";
   return `Older detail is in \`${path}\`.${from}${secs}.`;
+}
+
+/** How the pointer line names a carried block: "carried session <id> (ended <time>)". */
+function blockName(block: string): string {
+  const m = CARRIED_BLOCK.exec(block.split("\n", 1)[0]!);
+  return m ? `carried session ${m[1]} (ended ${m[2]})` : "a carried session";
 }
 
 function clipTo(text: string, n: number): string {
@@ -116,17 +135,23 @@ export function fitRecap(preamble: string, note: string, path: string, budget = 
   const { head, sections: secs } = sections(note);
   const first = secs.filter((s) => s.heading.startsWith("## The user's first request"));
   const state = STATE_HEADINGS.flatMap((h) => secs.filter((s) => s.heading.startsWith(h)));
-  // Lowest priority: files read, then the carried section.
-  const low = [...LOW_HEADINGS.flatMap((h) => secs.filter((s) => s.heading.startsWith(h))), ...secs.filter((s) => s.heading === CARRY_HEADING)];
+  // Lowest priority: files read, then each block carried from earlier sessions, newest first.
+  const low = LOW_HEADINGS.flatMap((h) => secs.filter((s) => s.heading.startsWith(h)));
+  const carried = secs.filter((s) => s.heading === CARRY_HEADING);
+  const blocks = carried.flatMap((s) => carriedBlocks(s.body.slice(s.body.indexOf("\n") + 1)));
   const all = messages(secs);
-  const known = new Set([...first, ...state, ...low]);
+  const known = new Set([...first, ...state, ...low, ...carried]);
   const other = secs.filter((s) => !known.has(s) && !s.heading.startsWith(USER_HEADING) && !s.heading.startsWith(ASSISTANT_HEADING));
 
-  const build = (st: Section[], kept: Message[], lw: Section[]) => {
+  const build = (st: Section[], kept: Message[], lw: Section[], cb: string[] = []) => {
     const dropped = all.filter((m) => !kept.includes(m));
     const leftOutFrom = dropped.length ? dropped[dropped.length - 1]!.ts : undefined;
-    const leftOut = [...state, ...low, ...other].filter((s) => !st.includes(s) && !lw.includes(s)).map((s) => s.heading);
-    const body = [head.trimEnd(), ...first.map((s) => s.body.trimEnd()), ...st.map((s) => s.body.trimEnd()), renderMessages(kept).trimEnd(), ...lw.map((s) => s.body.trimEnd())]
+    const leftOut = [
+      ...[...state, ...low, ...other].filter((s) => !st.includes(s) && !lw.includes(s)).map((s) => s.heading.replace(/^## /, "")),
+      ...blocks.filter((b) => !cb.includes(b)).map(blockName),
+    ];
+    const carriedText = cb.length ? `${CARRY_HEADING}\n\n${cb.join("\n\n")}` : "";
+    const body = [head.trimEnd(), ...first.map((s) => s.body.trimEnd()), ...st.map((s) => s.body.trimEnd()), renderMessages(kept).trimEnd(), ...lw.map((s) => s.body.trimEnd()), carriedText]
       .filter(Boolean).join("\n\n");
     const context = `${preamble}\n\n${body}\n\n${pointer(path, leftOutFrom, leftOut)}\n`;
     return { context, leftOutFrom };
@@ -154,8 +179,14 @@ export function fitRecap(preamble: string, note: string, path: string, budget = 
   // Then the files read, if there is room.
   let lw: Section[] = [];
   for (const s of low) if (fits(build(st, kept, [...lw, s]))) lw = [...lw, s];
+  // Then the carried blocks, newest first, while whole blocks fit: an older block never goes in without the newer ones.
+  let cb: string[] = [];
+  for (const b of blocks) {
+    if (!fits(build(st, kept, lw, [...cb, b]))) break;
+    cb = [...cb, b];
+  }
 
-  let { context, leftOutFrom } = build(st, kept, lw);
+  let { context, leftOutFrom } = build(st, kept, lw, cb);
   if (context.length > budget) {
     // Only the header and the pointer are left, and they do not fit: cut the header.
     const tail = `\n\n${pointer(path, leftOutFrom, [])}\n`;

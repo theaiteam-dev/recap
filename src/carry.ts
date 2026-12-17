@@ -9,14 +9,13 @@
 // or less. A newest block that is over the limit on its own is shortened the way a long recap is
 // for loading (fitRecap: header, state, newest messages) and names its full copy in loaded/.
 import { CARRY_HEADING } from "./note.ts";
-import { fitRecap } from "./split.ts";
+import { carriedBlocks, fitRecap } from "./split.ts";
 
 /** The most earlier sessions carried. */
 export const CARRY_HOPS = 3;
 /** The most characters in the carried section, heading included. */
 export const CARRY_MAX = 20_000;
 
-const BLOCK = /^### Carried session \S+, ended .+$/;
 const TITLE = "# Recap of the previous context";
 const WRITTEN = /Note written \[(\d{4}-\d\d-\d\d \d\d:\d\dZ)\]/;
 
@@ -41,12 +40,7 @@ export function splitCarried(note: string): { own: string; blocks: string[] } {
   const lines = note.split("\n");
   const at = lines.indexOf(CARRY_HEADING);
   if (at < 0) return { own: note, blocks: [] };
-  const blocks: string[][] = [];
-  for (const line of lines.slice(at + 1)) {
-    if (BLOCK.test(line)) blocks.push([]);
-    blocks[blocks.length - 1]?.push(line);
-  }
-  return { own: lines.slice(0, at).join("\n").trimEnd(), blocks: blocks.map((b) => b.join("\n").trim()) };
+  return { own: lines.slice(0, at).join("\n").trimEnd(), blocks: carriedBlocks(lines.slice(at + 1).join("\n")) };
 }
 
 /** Indents lines of a recap's own part that would read as the carried heading or a block label. */

@@ -47,7 +47,7 @@ Claude Code caps a hook's `additionalContext` at 10,000 characters. Over that, i
 2. the state: `git status` and unpushed commits, the last test or build, work not reported finished, files edited, and issues and pull requests opened;
 3. the newest messages, user and assistant, working back in time and shown oldest first in one section. Whole messages are kept or left out; only a newest message that does not fit on its own is clipped;
 4. the files read, if there is room;
-5. the section carried from earlier sessions, if there is room. When it does not fit, the last line lists it as left out; the full recap always holds it.
+5. the blocks carried from earlier sessions, newest first, whole blocks only, while they fit, under the section's heading. An older block never goes in without the newer ones. The last line names each block left out by session and end time ("carried session <id> (ended 2026-12-16 10:05Z)"); the full recap always holds them.
 
 The last line names the full recap, `loaded/<new session>.md` under the data directory, and the time of the newest message left out: "Older detail is in `<path>`. Read it if you need anything from 2026-12-16 10:17Z or earlier." A recap that fits is sent whole, unchanged.
 

@@ -180,13 +180,21 @@ jq -r 'select(.event=="fire") | .outcome | if .=="superseded" or .=="turn in pro
 
 In code, `outcomeName()` in `src/ledger.ts` does the same mapping.
 
+Claude Code can run the Stop hook before the turn's reply reaches the transcript. The hook waits up to 1.8 s for it. If the reply is still missing, the hook writes nothing, logs `stale read` (with the turn-old `context` and `lastCallAt` it parsed), and starts a detached `recap stop-late`, so the turn ends without waiting. The late Stop polls the transcript for up to 30 s and logs `stale reread` with one of these outcomes:
+
+- `reply landed`: it writes the recap, state and record, logs the turn's `stop` line with `late: true`, and plans the trigger from the new reply's context and call time.
+- `reply never landed` (an aborted or crashed turn): it does the same from what is on disk, and takes the call as made when the hook ran, since a Stop always follows a model call.
+- `next turn started` or `superseded` (a later prompt or Stop now owns the session): it writes nothing, and the later turn's Stop writes the recap.
+
+It runs the same checks as the hook (eligibility and the T3 own-session check) before it writes, and it leaves the pane or thread record alone if another session wrote it after the hook ran (`keep record`). The hook cancels the previous turn's sleeping trigger itself, without waiting for the late Stop. Each turn ends with at most one `stop` line, so a `stop` that repeats the previous turn's context for the same session has a `stale reread` line before it.
+
 ## Commands
 
 ```sh
 bun bin/recap.ts note <transcript.jsonl>   # print the recap for any transcript
 ```
 
-`stop`, `session-start` and `prompt` are the hooks; `fire` is scheduled by the Stop hook.
+`stop`, `session-start` and `prompt` are the hooks; `fire` is scheduled by the Stop hook, and `stop-late` is started by it when the turn's reply was not on disk yet.
 
 ## Known limits
 

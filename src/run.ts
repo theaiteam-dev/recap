@@ -125,32 +125,112 @@ function schedule(state: SessionState, reason: "size" | "idle", delaySeconds: nu
   return child.pid ?? 0;
 }
 
-/** Stop hook: rewrite the session's note and schedule a trigger for this turn. */
-export async function stop(input: HookInput): Promise<void> {
-  if (!input.session_id || !input.transcript_path || input.agent_id || !existsSync(input.transcript_path)) return;
-  // Claude Code can run this hook before the turn's last entries reach the file
-  // (seen live: the final reply landed 40 ms after the hook read it). Wait for a
-  // reply that is newer than the last typed message.
-  let s = parseTranscript(input.transcript_path);
-  for (let i = 0; i < 6 && !replied(s); i++) { await sleep(300); s = parseTranscript(input.transcript_path); }
+/** How long the Stop hook itself waits for the turn's reply to reach the transcript. RECAP_REPLY_WAIT_MS: test only. */
+const replyWaitMs = () => num("REPLY_WAIT_MS", 1800);
+/** How long the late Stop (stopLate) waits for a reply the hook did not see. RECAP_STALE_WAIT_MS: test only. */
+const staleWaitMs = () => num("STALE_WAIT_MS", 30_000);
+
+/** Logs a skip and returns false when recap must not act on this session's Stop. */
+function mayAct(input: HookInput, s: Session): boolean {
   const why = eligible(s);
-  if (why) { log("skip", { session: input.session_id, why }); return; }
+  if (why) { log("skip", { session: input.session_id, why }); return false; }
   // In a T3 thread only the thread's own session writes a recap, the record or a trigger: a
   // `claude -p` run from the agent's shell inherits the thread's environment (see t3Session).
   const thread = thisThread();
   if (thread) {
-    const own = t3Session(thread, input.session_id, t3StatePath());
-    if (!own.own) { log("skip", { session: input.session_id, why: own.why, thread }); return; }
+    const own = t3Session(thread, input.session_id!, t3StatePath());
+    if (!own.own) { log("skip", { session: input.session_id, why: own.why, thread }); return false; }
   }
-  // A Stop hook always follows a model call. If this turn's reply still is not on disk after the
-  // wait, the parsed call time is a turn old (seen in the ledger: -539 s idle schedules), so take
-  // the call as made now rather than skip the idle trigger of a warm cache. Full fix: #14.
-  const stale = !replied(s);
-  if (stale) log("stale read", { session: input.session_id, lastCallAt: s.lastCallAt, context: s.context });
-  const lastCallAt = stale ? new Date().toISOString() : s.lastCallAt;
-  const prev = readSession(input.session_id);
+  return true;
+}
+
+/** What the Stop hook hands to the late Stop when the reply was not on disk (#14). */
+export interface LateStop {
+  input: HookInput;
+  /** Time of the last typed message when the hook ran: the reply must be at least this new. */
+  askedAt: string;
+  /** When the hook ran; taken as the call time if the reply never lands. */
+  hookAt: string;
+  /** The session's seq when the hook ran; a Stop that has run since owns the recap. */
+  seq: number;
+}
+
+/**
+ * Stop hook: rewrite the session's note and schedule a trigger for this turn.
+ * Claude Code can run it before the turn's last entries reach the transcript (#14: seen 40 ms late
+ * and over 1.8 s late). The hook waits up to 1.8 s; if the reply still is not there, it writes
+ * nothing, logs `stale read` and leaves the turn to a detached late Stop (stopLate), so the hook
+ * returns quickly and the turn still gets one recap and one `stop` line.
+ */
+export async function stop(input: HookInput): Promise<void> {
+  if (!input.session_id || !input.transcript_path || input.agent_id || !existsSync(input.transcript_path)) return;
+  const hookAt = new Date().toISOString();
+  let s = parseTranscript(input.transcript_path);
+  const waitMs = replyWaitMs();
+  for (let waited = 0; waited < waitMs && !replied(s); waited += 300) { await sleep(Math.min(300, waitMs - waited)); s = parseTranscript(input.transcript_path); }
+  if (!mayAct(input, s)) return;
+  if (!replied(s)) {
+    // Only the fields the late Stop reads go on its command line. Claude Code's full Stop payload can
+    // carry the final reply (last_assistant_message), and Linux caps one argument at 128 KB.
+    const { session_id, transcript_path, cwd, agent_id } = input;
+    const late: LateStop = {
+      input: { session_id, transcript_path, ...(cwd !== undefined ? { cwd } : {}), ...(agent_id !== undefined ? { agent_id } : {}) }, askedAt: s.typed[s.typed.length - 1]?.ts ?? "", hookAt,
+      seq: readSession(input.session_id)?.seq ?? 0,
+    };
+    // A turn ended, so the previous turn's trigger is cancelled now, not when the late Stop finishes.
+    cancelTrigger(readSession(input.session_id));
+    const stale = { session: input.session_id, lastCallAt: s.lastCallAt, context: s.context, waitedMs: waitMs };
+    try {
+      const child = spawn("bun", [BIN, "stop-late", JSON.stringify(late)], {
+        // Pin the data directory so the late Stop reads and writes the files this hook would have.
+        detached: true, stdio: "ignore", env: { ...process.env, RECAP_DIR: DIR },
+      });
+      child.on("error", (error) => log("error", { command: "stop-late", session: input.session_id, message: error.message }));
+      child.unref();
+      log("stale read", { ...stale, latePid: child.pid ?? 0 });
+    } catch (error) {
+      log("stale read", { ...stale, latePid: 0, spawnError: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+  finishStop(input, s, s.lastCallAt);
+}
+
+/**
+ * The late Stop: waits up to RECAP_STALE_WAIT_MS for the reply the Stop hook did not see, then
+ * does the hook's work once. It logs `stale reread` with its outcome: `reply landed`, `reply never
+ * landed` (an aborted or crashed turn: the recap is written from what is on disk and the call is
+ * taken as made when the hook ran, since a Stop always follows a model call), `next turn started`
+ * or `superseded` (a later prompt or Stop now owns the session; nothing is written).
+ */
+export async function stopLate(late: LateStop): Promise<void> {
+  const { input, askedAt, hookAt, seq } = late;
+  if (!input.session_id || !input.transcript_path || !existsSync(input.transcript_path)) return;
+  const started = Date.now();
+  const deadline = started + staleWaitMs();
+  const waited = () => Date.now() - started;
+  let s = parseTranscript(input.transcript_path);
+  const newTurn = () => (s.typed[s.typed.length - 1]?.ts ?? "") > askedAt;
+  while (!replied(s) && !newTurn() && Date.now() < deadline) { await sleep(500); s = parseTranscript(input.transcript_path); }
+  const base = { session: input.session_id, waitedMs: waited() };
+  if (newTurn()) return log("stale reread", { ...base, outcome: "next turn started" });
+  if ((readSession(input.session_id)?.seq ?? 0) !== seq) return log("stale reread", { ...base, outcome: "superseded" });
+  const landed = replied(s);
+  log("stale reread", { ...base, outcome: landed ? "reply landed" : "reply never landed", lastCallAt: s.lastCallAt, context: s.context });
+  // The same checks as the hook (#29's own-session check included), in case the session changed meanwhile.
+  if (!mayAct(input, s)) return;
+  finishStop(input, s, landed ? s.lastCallAt : hookAt, hookAt);
+}
+
+/**
+ * The Stop hook's work once the transcript is read: recap, state, record, `stop` line and trigger.
+ * `lateFrom`: set by the late Stop to the time its hook ran.
+ */
+function finishStop(input: HookInput, s: Session, lastCallAt: string, lateFrom = ""): void {
+  const late = Boolean(lateFrom);
+  const prev = readSession(input.session_id!);
   const state: SessionState = {
-    sessionId: input.session_id, root: prev?.root ?? input.session_id, transcript: input.transcript_path,
+    sessionId: input.session_id!, root: prev?.root ?? input.session_id!, transcript: input.transcript_path!,
     cwd: input.cwd ?? s.cwd, pane: thisPane(), thread: thisThread(), context: s.context, lastCallAt,
     ttlMinutes: s.ttlMinutes, summary: summaryLine(s), updatedAt: new Date().toISOString(), seq: (prev?.seq ?? 0) + 1,
     pending: pendingJobs(s),
@@ -162,15 +242,19 @@ export async function stop(input: HookInput): Promise<void> {
   const held = key ? readPane(key) : null;
   // A late Stop (its reply wait ended after a clear) neither writes the record nor arms a trigger:
   // the pane or thread now holds a later session, which a trigger of this one must not clear.
-  const later = Boolean(key) && heldByLaterSession(held, state.sessionId, state.root);
+  // A late Stop also leaves a record another session wrote after its hook ran: after a clear, that
+  // session's own Stop rewrites the record with reason "manual", which heldByLaterSession does not see.
+  const later = Boolean(key) && (heldByLaterSession(held, state.sessionId, state.root)
+    || (late && held !== null && held.sessionId !== state.sessionId && held.at > lateFrom));
   if (later) {
-    log("keep record", { session: state.sessionId, holder: held!.sessionId, why: "a clear already started a later session here" });
+    const why = heldByLaterSession(held, state.sessionId, state.root) ? "a clear already started a later session here" : "another session wrote the record after this Stop's hook ran";
+    log("keep record", { session: state.sessionId, holder: held!.sessionId, why });
   } else if (key) {
     writePane(key, { sessionId: state.sessionId, root: state.root, note: sessionNote(state.sessionId), summary: state.summary, at: state.updatedAt, reason: "manual" });
   }
   log("stop", {
     session: state.sessionId, context: state.context, pane: state.pane, ...(state.thread ? { thread: state.thread } : {}), arm: arm(state.root),
-    carried_hops: carried.hops, carried_chars: carried.chars,
+    carried_hops: carried.hops, carried_chars: carried.chars, ...(late ? { late: true } : {}),
   });
   if (!state.pane && !state.thread) return;
   if (later) {

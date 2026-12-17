@@ -46,7 +46,12 @@ async function secondTurnUnanswered(id: string): Promise<{ path: string; firstCa
 }
 
 const saved: Record<string, string | undefined> = {};
-beforeEach(() => { for (const k of ["RECAP_STALE_WAIT_MS", "T3CODE_HOME", "T3CODE_THREAD_ID", "CLAUDE_CODE_ENTRYPOINT"]) saved[k] = process.env[k]; });
+// The hook's own wait is 1.8 s in use; a short one keeps these tests quick.
+const REPLY_WAIT_MS = 300;
+beforeEach(() => {
+  for (const k of ["RECAP_REPLY_WAIT_MS", "RECAP_STALE_WAIT_MS", "T3CODE_HOME", "T3CODE_THREAD_ID", "CLAUDE_CODE_ENTRYPOINT"]) saved[k] = process.env[k];
+  process.env.RECAP_REPLY_WAIT_MS = String(REPLY_WAIT_MS);
+});
 afterEach(() => { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
 
 test("a reply that lands after the hook's read gets the new turn's context and call time, in one recap and one stop line", async () => {
@@ -58,7 +63,7 @@ test("a reply that lands after the hook's read gets the new turn's context and c
   await stop({ session_id: id, transcript_path: path, cwd: tmp() });
   // The hook wrote nothing for the second turn and handed it to the late Stop.
   expect(events(id, "stop")).toHaveLength(1);
-  expect(events(id, "stale read")[0]).toMatchObject({ context: 184_809, waitedMs: 1800 });
+  expect(events(id, "stale read")[0]).toMatchObject({ context: 184_809, waitedMs: REPLY_WAIT_MS });
   expect(readSession(id)!.seq).toBe(1);
 
   const callAt = iso();
@@ -75,7 +80,7 @@ test("a reply that lands after the hook's read gets the new turn's context and c
 });
 
 test("a reply that never lands: after the wait the recap is written once from what is on disk, the call taken as made at the hook", async () => {
-  process.env.RECAP_STALE_WAIT_MS = "1000";
+  process.env.RECAP_STALE_WAIT_MS = "500";
   const id = `stale-never-${process.pid}`;
   const { path, firstCallAt } = await secondTurnUnanswered(id);
   const before = iso();
@@ -84,14 +89,14 @@ test("a reply that never lands: after the wait the recap is written once from wh
   expect(stops[1]).toMatchObject({ context: 184_809, late: true });
   const [reread] = events(id, "stale reread");
   expect(reread).toMatchObject({ outcome: "reply never landed", lastCallAt: firstCallAt, context: 184_809 });
-  expect(reread!.waitedMs as number).toBeGreaterThanOrEqual(1000);
+  expect(reread!.waitedMs as number).toBeGreaterThanOrEqual(500);
   const state = readSession(id)!;
   expect(state.seq).toBe(2);
   // Not the previous turn's call time: a Stop always follows a model call.
   expect(state.lastCallAt >= before).toBe(true);
   expect(state.lastCallAt <= (stops[1]!.at as string)).toBe(true);
   // Only one late Stop ran: nothing more is written later.
-  await Bun.sleep(1500);
+  await Bun.sleep(500);
   expect(events(id, "stop")).toHaveLength(2);
 });
 
@@ -135,4 +140,19 @@ test("a session the hook skips is not handed to a late Stop", async () => {
   await stop({ session_id: id, transcript_path: path, cwd: tmp() });
   expect(events(id, "skip")[0]).toMatchObject({ why: "not an interactive session" });
   expect(events(id, "stale read")).toHaveLength(0);
+});
+
+test("a Stop payload with a long final reply still gets a late Stop: only the fields it reads go on its command line", async () => {
+  const id = `stale-big-${process.pid}`;
+  const { path } = await secondTurnUnanswered(id);
+  // Claude Code's Stop payload carries more than recap reads, such as the final reply; Linux caps one argument at 128 KB.
+  const input = { session_id: id, transcript_path: path, cwd: tmp(), hook_event_name: "Stop", last_assistant_message: "x".repeat(200_000) };
+  await stop(input);
+  expect(events(id, "stale read")[0]).toMatchObject({ latePid: expect.any(Number) });
+  expect(events(id, "stale read")[0]!.latePid).toBeGreaterThan(0);
+  const callAt = iso();
+  append(path, reply("second answer", callAt, 186_238));
+  const stops = await until(id, "stop", 2);
+  expect(stops[1]).toMatchObject({ context: 186_238, late: true });
+  expect(events(id, "error")).toHaveLength(0);
 });

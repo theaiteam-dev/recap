@@ -23,6 +23,8 @@ export interface Session {
   opened: Opened[];
   /** Context of the last main-thread call: input + cache read + cache write. */
   context: number;
+  /** The highest context of any main-thread call. A compaction lowers `context`, not this. */
+  peak: number;
   /** Time of the last main-thread assistant call, ISO. */
   lastCallAt: string;
   /** Cache lifetime of that call in minutes: 60, or 5 when only the 5-minute cache was written. */
@@ -75,7 +77,7 @@ function slashCommand(text: string): string | null {
 export function parseTranscript(path: string): Session {
   const s: Session = {
     typed: [], askedAt: "", said: [], edited: new Map(), read: new Map(), lastTest: null, started: [], opened: [],
-    context: 0, lastCallAt: "", ttlMinutes: 60, entrypoint: "", isTeammate: false, hasTypedPrompt: false, cwd: "",
+    context: 0, peak: 0, lastCallAt: "", ttlMinutes: 60, entrypoint: "", isTeammate: false, hasTypedPrompt: false, cwd: "",
   };
   const uses = new Map<string, { name: string; input: Record<string, unknown>; ts: string }>();
   const order: string[] = [];
@@ -126,7 +128,7 @@ export function parseTranscript(path: string): Session {
       const n = (k: string) => Number(usage[k] ?? 0);
       const context = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
       if (context > 0) {
-        s.context = context; s.lastCallAt = ts;
+        s.context = context; s.peak = Math.max(s.peak, context); s.lastCallAt = ts;
         const cc = usage.cache_creation as Record<string, number> | undefined;
         if (cc) s.ttlMinutes = (cc.ephemeral_1h_input_tokens ?? 0) === 0 && (cc.ephemeral_5m_input_tokens ?? 0) > 0 ? 5 : 60;
       }

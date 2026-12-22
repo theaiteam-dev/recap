@@ -2,7 +2,7 @@
 // repo root. The import makes it apply from any directory: tests never touch the live data
 // directory, never reach a real herdr pane or T3 thread, and never inherit the auto-clear flag.
 // It must run before any src module is loaded, because src/env.ts reads RECAP_DIR at load time.
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -17,7 +17,10 @@ if (process.platform === "linux") {
   try {
     const dir = mkdtempSync("/dev/shm/recap-tests-");
     process.env.TMPDIR = dir;
-    process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+    // bun test runs no exit handler, so each run removes what runs over an hour old left (about 12 MB each).
+    for (const old of readdirSync("/dev/shm").filter((n) => n.startsWith("recap-tests-")).map((n) => join("/dev/shm", n))) {
+      if (Date.now() - statSync(old).mtimeMs > 3_600_000) rmSync(old, { recursive: true, force: true });
+    }
   } catch { /* no /dev/shm: the default stays */ }
 }
 process.env.RECAP_DIR = mkdtempSync(join(tmpdir(), "recap-test-data-"));

@@ -6,7 +6,7 @@ Recap is a set of Claude Code hooks. After every turn it writes a short recap of
 
 Why: when a long session sits idle past the cache lifetime, the next prompt pays to cache the whole context again. Clearing costs nothing until the next prompt, and the recap is a few thousand tokens.
 
-Status: early. It runs on Linux with [herdr](https://herdr.dev) panes and [T3 Code](https://t3.codes) threads (tested on T3 0.1.16). Codex and Antigravity support is planned.
+Status: early. It runs on Linux and macOS with [herdr](https://herdr.dev) panes and [T3 Code](https://t3.codes) threads (tested on T3 0.1.16). Codex and Antigravity support is planned.
 
 ## Goals
 

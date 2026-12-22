@@ -96,7 +96,8 @@ describe("recap session-start (the hook, run as a command)", () => {
   function run(dir: string, sessionId: string, env: Record<string, string> = PANE) {
     const out = spawnSync("bun", [BIN, "session-start"], {
       input: JSON.stringify({ session_id: sessionId, source: "clear", transcript_path: "", cwd: "/repo" }),
-      env: { PATH: process.env.PATH ?? "", HOME: dir, RECAP_DIR: dir, CLAUDE_CODE_ENTRYPOINT: "cli", ...env },
+      // bun test runs in UTC; the hook prints local times, so it gets this process's zone.
+      env: { PATH: process.env.PATH ?? "", HOME: dir, RECAP_DIR: dir, CLAUDE_CODE_ENTRYPOINT: "cli", TZ: Intl.DateTimeFormat().resolvedOptions().timeZone, ...env },
       encoding: "utf8",
     });
     return JSON.parse(out.stdout || "{}") as { systemMessage?: string; hookSpecificOutput?: { additionalContext?: string } };

@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { derivedFromClear } from "../../src/previous.ts";
-import { eligible, fire, pendingTrigger, sessionStart, stop, triggerDelay } from "../../src/run.ts";
+import { eligible, fire, pendingTrigger, sessionStart, splitPs, stop, triggerDelay } from "../../src/run.ts";
 import {
   DIR, loadedNote, paneKey, readLoaded, readPane, readSession, sessionNote, thisPane, thisThread, threadKey, write, writePane, writeSession,
   type SessionState,
@@ -141,6 +141,15 @@ test("pendingTrigger matches only this session's trigger while it sleeps", () =>
   expect(pendingTrigger(["sh", "-c", "sleep 600"], "s-1")).toBe(false);
   expect(pendingTrigger(["vim", "fire", "s-1"], "s-1")).toBe(false);
   expect(pendingTrigger([], "s-1")).toBe(false);
+});
+
+test("splitPs gives pendingTrigger the wrapper's argv from a ps line", () => {
+  const script = `sleep 600; exec bun "/x/bin/recap.ts" fire "s-1" 3 size`;
+  expect(splitPs(`sh -c ${script}\n`)).toEqual(["sh", "-c", script]);
+  expect(pendingTrigger(splitPs(`sh -c ${script}\n`), "s-1")).toBe(true);
+  expect(pendingTrigger(splitPs(`sh -c ${script}\n`), "s-2")).toBe(false);
+  expect(pendingTrigger(splitPs("bun /x/bin/recap.ts fire s-1 3 size\n"), "s-1")).toBe(false);
+  expect(splitPs("")).toEqual([]);
 });
 
 // ---------- thread status ----------
@@ -442,7 +451,7 @@ async function stopT3(id: string): Promise<SessionState> {
 const ledger = (session: string, event: string) =>
   readFileSync(join(DIR, "ledger.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>)
     .filter((e) => e.event === event && e.session === session);
-const alive = (pid: number) => { try { return readFileSync(`/proc/${pid}/cmdline`, "utf8").length > 0; } catch { return false; } };
+const alive = (pid: number) => { try { return process.kill(pid, 0); } catch { return false; } };
 
 test("the Stop hook in notify-only mode makes no t3 call and records no run count", async () => {
   show();

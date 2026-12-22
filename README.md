@@ -45,7 +45,7 @@ The recap shows the user's last ten messages. With `RECAP_DECISIONS=1`, a long s
 
 It runs in a herdr pane or T3 thread once the session's context has reached `RECAP_DECISIONS_MIN` (150k) at any point, a later compaction included, and the user has typed more than ten messages. The Stop hook starts it in the background and never waits for it. It runs again each time five more messages have left the last ten.
 
-1. A script splits the older messages into lines with ids. Pasted text, slash commands, and messages from other agents or scheduled tasks are left out.
+1. A script splits the older messages into lines with ids. Text the user pasted, slash commands, and messages from other agents or scheduled tasks are left out.
 2. Haiku picks the ids of lines that may hold a decision. It sees the part of the agent's message each line answers.
 3. Haiku then keeps each picked idea or cuts it as finished, replaced by a later idea, or not a decision. An idea it gives no clear answer for stays.
 4. The script copies the text of what is left. The model never writes any of it.

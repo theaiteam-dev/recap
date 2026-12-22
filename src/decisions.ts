@@ -8,7 +8,7 @@
 // An idea pass 2 does not answer for stays, and so does one "replaced" by nothing later.
 //
 // No file or process access here; decide.ts runs the model and writes the files.
-import { clip, oneLine, stamp, USER_CLIP, USER_MESSAGES } from "./note.ts";
+import { clip, oneLine, stamp, USER_MESSAGES } from "./note.ts";
 import type { Said, Session, Typed } from "./transcript.ts";
 
 /** Messages that leave the last ten before the list is made again. */
@@ -32,8 +32,28 @@ interface Line { id: string; msg: number; text: string; raw: string; num?: strin
 /** Typed messages that are not the user's words: another T3 thread's agent, or a scheduled task (withoutT3Note). */
 const NOT_THE_USER = /^\[from (T3 thread|a T3 scheduled task)/;
 
-/** Text a person pasted in is not their decision; it is only marked. */
-const withoutPaste = (text: string) => text.replace(/<pasted_content[\s\S]*?<\/pasted_content[^>]*>/g, "[pasted text]").trim();
+/**
+ * Text a person pasted in is not their decision; it is only marked. An opening tag needs a closing
+ * tag with its own id, so a tag the user typed does not take their words with it.
+ */
+export function withoutPaste(text: string): string {
+  const open = /<pasted_content(?: id="([^"]*)")?>/g;
+  const missing = new Set<string>(); // closing tags known not to come, so each is searched for once
+  let out = "";
+  let from = 0;
+  for (let m = open.exec(text); m; m = open.exec(text)) {
+    const close = [...(m[1] === undefined ? [] : [`</pasted_content id="${m[1]}">`]), "</pasted_content>"].find((c) => {
+      if (missing.has(c)) return false;
+      if (text.indexOf(c, open.lastIndex) >= 0) return true;
+      missing.add(c);
+      return false;
+    });
+    if (!close) continue;
+    out += `${text.slice(from, m.index)}[pasted text]`;
+    from = open.lastIndex = text.indexOf(close, open.lastIndex) + close.length;
+  }
+  return (out + text.slice(from)).trim();
+}
 
 /** "/model opus", but not a message that starts with a file path. */
 const SLASH_COMMAND = /^\/[\w:-]+(\s|$)/;
@@ -163,20 +183,25 @@ export function parsePicks(out: string, lines: Line[]): Line[][] {
 
 type Verdict = { kind: Kind } | { why: string };
 
-/** Pass 2's answer by idea. Anything unclear is kept: an idea without a verdict, or replaced by nothing later. */
+/** Pass 2's answer by idea. Anything unclear is kept: an idea without a verdict, or replaced by nothing later, or by a mere question. */
 export function parseVerdicts(out: string, groups: Line[][]): Verdict[] {
   const said = new Map<string, Verdict>();
+  const replaced: { i: number; id: string; by: number }[] = [];
+  const TALK = "a question, a status note or thinking aloud";
   const index = (id: string) => groups.findIndex((g) => g.some((l) => l.id === id));
   for (const m of out.matchAll(/^[\s*`-]*(\d+\.\d+)\S*\s+(CUT|KEEP)\s+(\w+)(.*)$/gm)) {
     const i = index(m[1]!);
     if (i < 0) continue;
     const id = groups[i]![0]!.id;
     if (m[2] === "KEEP") said.set(id, { kind: m[3] === "RULE" || m[3] === "OPEN" ? m[3] : "PREF" });
-    else if (m[3] === "done" || m[3] === "talk") said.set(id, { why: m[3] === "done" ? "finished" : "a question, a status note or thinking aloud" });
-    else if (m[3] === "replaced") {
-      const by = /BY\s+(\d+\.\d+)/.exec(m[4]!)?.[1] ?? "";
-      if (index(by) > i) said.set(id, { why: `replaced by: ${clip(groups[index(by)]!.map((l) => l.text).join(" "), 200)}` });
-    }
+    else if (m[3] === "done" || m[3] === "talk") said.set(id, { why: m[3] === "done" ? "finished" : TALK });
+    else if (m[3] === "replaced") replaced.push({ i, id, by: index(/BY\s+(\d+\.\d+)/.exec(m[4]!)?.[1] ?? "") });
+  }
+  for (const { i, id, by } of replaced) {
+    if (by <= i) continue;
+    const target = said.get(groups[by]![0]!.id);
+    if (target && "why" in target && target.why === TALK) continue;
+    said.set(id, { why: `replaced by: ${clip(groups[by]!.map((l) => l.text).join(" "), 200)}` });
   }
   return groups.map((g) => said.get(g[0]!.id) ?? { kind: "PREF" });
 }
@@ -228,7 +253,7 @@ export function renderDecisions(list: Decisions | null, uncovered: Typed[], cutP
     if (ideas.length) out.push(heading, "", ...ideas.map(item), "");
   }
   if (uncovered.length) {
-    let shown = uncovered.map((t) => `- ${stamp(t.ts)} ${oneLine(clip(withoutPaste(t.text), USER_CLIP))}`);
+    let shown = uncovered.map((t) => `- ${stamp(t.ts)} ${oneLine(clip(withoutPaste(t.text), VERBATIM_MAX))}`);
     while (shown.length > 1 && shown.join("\n").length > VERBATIM_MAX) shown = shown.slice(1);
     out.push(list ? "## Messages since this list was made, word for word" : "## Earlier messages, word for word", "");
     if (shown.length < uncovered.length) out.push(`${uncovered.length - shown.length} older messages are left out here. They are in the transcript the recap names.`, "");

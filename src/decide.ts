@@ -49,8 +49,11 @@ function writeFiles(id: string, s: Session, state: DecisionState): void {
  */
 export function prepare(id: string, s: Session, min: number): boolean {
   if (!longEnough(s, min)) return false;
-  const state = readDecisions(id) ?? NONE;
+  let state = readDecisions(id) ?? NONE;
   writeFiles(id, s, state);
+  // A run may have ended since the state was read: do not leave the older list on top of its newer one.
+  const now = readDecisions(id) ?? NONE;
+  if (now.through !== state.through) { state = now; writeFiles(id, s, state); }
   if (!due(s, state, Date.now())) return false;
   writeDecisions(id, { ...state, tried: olderMessages(s).at(-1)!.ts, running: new Date().toISOString() });
   return true;
@@ -91,6 +94,7 @@ export const askClaude: Ask = (system, input) => new Promise((resolve, reject) =
 
 /** `recap decide <session>`: makes the list and writes the files. A failed call leaves the last list in place. */
 export async function decide(id: string, ask: Ask = askClaude): Promise<void> {
+  if (!decisionsOn()) return;
   const transcript = readSession(id)?.transcript;
   const state = readDecisions(id);
   if (!transcript || !state || !existsSync(transcript)) return;

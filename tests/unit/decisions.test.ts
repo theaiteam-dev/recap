@@ -1,10 +1,10 @@
 import "../setup.ts"; // first: isolates the test from live data and real CLIs, from any directory
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { decisionFiles, due } from "../../src/decide.ts";
-import { extract, olderMessages, parsePicks, parseVerdicts, renderDecisions, splitLines } from "../../src/decisions.ts";
+import { decide, decisionFiles, due } from "../../src/decide.ts";
+import { extract, olderMessages, parsePicks, parseVerdicts, renderDecisions, splitLines, withoutPaste } from "../../src/decisions.ts";
 import { buildNote } from "../../src/note.ts";
 import { stop } from "../../src/run.ts";
 import { DIR, decisionsCut, decisionsNote, readDecisions, sessionNote, write, writeLoaded } from "../../src/state.ts";
@@ -223,6 +223,41 @@ test("a message of links with many parts is checked quickly", () => {
   const start = performance.now();
   expect(splitLines(s)).toHaveLength(1);
   expect(performance.now() - start).toBeLessThan(500);
+});
+
+test("a long older message is word for word until the list covers it", () => {
+  const long = `${"x".repeat(1250)} Never deploy without approval.`;
+  expect(renderDecisions(null, [{ ts: at(), text: long }], "/cut")).toContain(long);
+});
+
+test("pasted text is taken out by its own closing tag, and unclosed tags cost little", () => {
+  expect(withoutPaste('a <pasted_content id="1">x <pasted_content id="2"> y</pasted_content id="1"> b')).toBe("a [pasted text] b");
+  expect(withoutPaste('The <pasted_content id="t"> tag stays. Keep retries at 3. <pasted_content id="1">x</pasted_content id="1">'))
+    .toBe('The <pasted_content id="t"> tag stays. Keep retries at 3. [pasted text]');
+  const start = performance.now();
+  withoutPaste("<pasted_content>".repeat(20_000));
+  expect(performance.now() - start).toBeLessThan(200);
+});
+
+test("a decision is not replaced by a later question", () => {
+  const groups = [1, 2, 3].map((m) => [{ id: `${m}.1`, msg: m - 1, text: `idea ${m}`, raw: `idea ${m}` }]);
+  expect(parseVerdicts("1.1 CUT replaced BY 3.1\n2.1 KEEP RULE\n3.1 CUT talk", groups)[0]).toEqual({ kind: "PREF" });
+});
+
+test("an error in the decision files does not stop the recap", async () => {
+  const id = `dec-error-${process.pid}`;
+  mkdirSync(decisionsNote(id), { recursive: true }); // a directory where the file goes
+  await hook(id, transcript([RULE, ...filler(10)]));
+  expect(readFileSync(sessionNote(id), "utf8")).toContain("filler message 10");
+});
+
+test("the worker does nothing once the setting is off", async () => {
+  const id = `dec-worker-${process.pid}`;
+  await hook(id, transcript([RULE, ...filler(10)]));
+  await ran(id);
+  delete process.env.RECAP_DECISIONS;
+  await decide(id, async () => { throw new Error("called"); });
+  expect(events(id)).toHaveLength(1);
 });
 
 test("a run that never ended stops counting as in progress", () => {

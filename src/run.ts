@@ -259,7 +259,10 @@ function finishStop(input: HookInput, s: Session, lastCallAt: string, lateFrom =
     pending: pendingJobs(s),
   };
   // Only a session in a pane or thread is ever loaded from its recap, so only there is a list worth a model call.
-  const listDue = decisionsOn() && Boolean(state.pane || state.thread) && prepare(state.sessionId, s, DECISIONS_MIN);
+  // The recap itself must not depend on it, so an error here is only logged.
+  let listDue = false;
+  try { listDue = decisionsOn() && Boolean(state.pane || state.thread) && prepare(state.sessionId, s, DECISIONS_MIN); }
+  catch (error) { log("error", { command: "decisions", session: state.sessionId, message: error instanceof Error ? error.message : String(error) }); }
   const carried = writeNote(state, s);
   writeSession(state);
   if (listDue) startDecide(state.sessionId);

@@ -13,6 +13,8 @@ export interface Opened { ts: string; url: string; title: string; later: string[
 
 export interface Session {
   typed: Typed[];
+  /** Time of the last message that asked for a reply: typed, or sent by another session. */
+  askedAt: string;
   said: Said[];
   edited: Map<string, number>;
   read: Map<string, number>;
@@ -33,7 +35,10 @@ export interface Session {
 
 const TEST_RE = /\b(test|tsc|pytest|vitest|jest|build|typecheck|lint|check)\b/;
 // Wrappers Claude Code writes around things the user did not type as a prompt.
-const NOT_TYPED = /^(<local-command-|<command-message>|<task-notification|<system-reminder|<teammate-message|<bash-(input|stdout|stderr)|\[Request interrupted|Caveat:)/;
+const NOT_TYPED = /^(<local-command-|<command-message>|<task-notification|<system-reminder|<bash-(input|stdout|stderr)|\[Request interrupted|Caveat:)/;
+
+// A message from another session: a tag, often with a line in front of it.
+const OTHER_SESSION = /^(Another Claude session sent a message:\s*)?<(teammate|agent|cross-session)-message[\s>]/;
 
 function textOf(content: unknown): string {
   if (typeof content === "string") return content;
@@ -69,7 +74,7 @@ function slashCommand(text: string): string | null {
 
 export function parseTranscript(path: string): Session {
   const s: Session = {
-    typed: [], said: [], edited: new Map(), read: new Map(), lastTest: null, started: [], opened: [],
+    typed: [], askedAt: "", said: [], edited: new Map(), read: new Map(), lastTest: null, started: [], opened: [],
     context: 0, lastCallAt: "", ttlMinutes: 60, entrypoint: "", isTeammate: false, hasTypedPrompt: false, cwd: "",
   };
   const uses = new Map<string, { name: string; input: Record<string, unknown>; ts: string }>();
@@ -106,10 +111,11 @@ export function parseTranscript(path: string): Session {
       }
       const text = withoutT3Note(textOf(message.content).trim());
       if (!text || o.isMeta || o.isCompactSummary || o.isVisibleInTranscriptOnly) continue;
+      if (OTHER_SESSION.test(text)) { s.askedAt = ts; continue; }
       const slash = slashCommand(text);
-      if (slash) { if (slash !== "/clear") s.typed.push({ ts, text: slash }); continue; }
+      if (slash) { if (slash !== "/clear") { s.typed.push({ ts, text: slash }); s.askedAt = ts; } continue; }
       if (NOT_TYPED.test(text)) continue;
-      s.typed.push({ ts, text });
+      s.typed.push({ ts, text }); s.askedAt = ts;
       continue;
     }
 

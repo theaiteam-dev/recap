@@ -51,9 +51,9 @@ export function eligible(s: Session, env: NodeJS.ProcessEnv = process.env): stri
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Whether the transcript holds a model call made after the last typed message. */
+/** Whether the transcript holds a model call made after the last message that asked for a reply. */
 function replied(s: Session): boolean {
-  const asked = s.typed[s.typed.length - 1]?.ts ?? "";
+  const asked = s.askedAt;
   const answered = s.said[s.said.length - 1]?.ts ?? "";
   return Boolean(s.lastCallAt) && s.lastCallAt >= asked && answered >= asked;
 }
@@ -160,7 +160,7 @@ function mayAct(input: HookInput, s: Session): boolean {
 /** What the Stop hook hands to the late Stop when the reply was not on disk (#14). */
 export interface LateStop {
   input: HookInput;
-  /** Time of the last typed message when the hook ran: the reply must be at least this new. */
+  /** Time of the last message that asked for a reply when the hook ran: the reply must be at least this new. */
   askedAt: string;
   /** When the hook ran; taken as the call time if the reply never lands. */
   hookAt: string;
@@ -187,7 +187,7 @@ export async function stop(input: HookInput): Promise<void> {
     // carry the final reply (last_assistant_message), and Linux caps one argument at 128 KB.
     const { session_id, transcript_path, cwd, agent_id } = input;
     const late: LateStop = {
-      input: { session_id, transcript_path, ...(cwd !== undefined ? { cwd } : {}), ...(agent_id !== undefined ? { agent_id } : {}) }, askedAt: s.typed[s.typed.length - 1]?.ts ?? "", hookAt,
+      input: { session_id, transcript_path, ...(cwd !== undefined ? { cwd } : {}), ...(agent_id !== undefined ? { agent_id } : {}) }, askedAt: s.askedAt, hookAt,
       seq: readSession(input.session_id)?.seq ?? 0,
     };
     // A turn ended, so the previous turn's trigger is cancelled now, not when the late Stop finishes.
@@ -223,7 +223,7 @@ export async function stopLate(late: LateStop): Promise<void> {
   const deadline = started + staleWaitMs();
   const waited = () => Date.now() - started;
   let s = parseTranscript(input.transcript_path);
-  const newTurn = () => (s.typed[s.typed.length - 1]?.ts ?? "") > askedAt;
+  const newTurn = () => s.askedAt > askedAt;
   while (!replied(s) && !newTurn() && Date.now() < deadline) { await sleep(500); s = parseTranscript(input.transcript_path); }
   const base = { session: input.session_id, waitedMs: waited() };
   if (newTurn()) return log("stale reread", { ...base, outcome: "next turn started" });

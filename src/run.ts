@@ -1,7 +1,7 @@
 // The recap commands: three Claude Code hooks (stop, session-start, prompt)
 // and the detached trigger (fire) that clears a herdr pane or a T3 Code thread.
 // Design and measurements: skim's private spec, docs/context-handoff.md in that repo.
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { type Carried, composeNote } from "./carry.ts";
@@ -97,8 +97,21 @@ export function pendingTrigger(cmdline: string[], sessionId: string): boolean {
     && script.startsWith("sleep ") && script.includes(` fire "${sessionId}" `);
 }
 
+/**
+ * Splits a `ps` command line into argv. `ps` joins the arguments with spaces, so the boundaries are
+ * gone; the only shape pendingTrigger needs back is `sh -c <script>`, so all after `-c` is one argument.
+ */
+export function splitPs(line: string): string[] {
+  const m = /^(\S+) (-c) (.+)$/s.exec(line.trim());
+  return m ? m.slice(1) : line.trim().split(/\s+/).filter(Boolean);
+}
+
+/** A process's command line, or [] when it is gone or unreadable. macOS has no /proc, so there it asks `ps`. */
 function cmdline(pid: number): string[] {
-  try { return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean); } catch { return []; }
+  try {
+    if (process.platform === "linux") return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean);
+    return splitPs(execFileSync("/bin/ps", ["-ww", "-o", "command=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 1000 }));
+  } catch { return []; }
 }
 
 /**

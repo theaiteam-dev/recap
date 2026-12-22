@@ -44,6 +44,7 @@ test("messages from other sessions are not the user's, but still ask for a reply
   const s = parseTranscript(transcript([
     user("first request"),
     user(tag),
+    user("<teammate-message teammate_id=\"x\">I saw <command-name>/review</command-name> in the log</teammate-message>"),
     user("<agent-message from=\"x\">hi</agent-message>"),
     user("<cross-session-message from=\"x\">hi</cross-session-message>"),
     user("Another Claude session sent a message: what does that line mean?"),

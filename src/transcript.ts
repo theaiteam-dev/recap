@@ -111,9 +111,9 @@ export function parseTranscript(path: string): Session {
       }
       const text = withoutT3Note(textOf(message.content).trim());
       if (!text || o.isMeta || o.isCompactSummary || o.isVisibleInTranscriptOnly) continue;
+      if (OTHER_SESSION.test(text)) { s.askedAt = ts; continue; }
       const slash = slashCommand(text);
       if (slash) { if (slash !== "/clear") { s.typed.push({ ts, text: slash }); s.askedAt = ts; } continue; }
-      if (OTHER_SESSION.test(text)) { s.askedAt = ts; continue; }
       if (NOT_TYPED.test(text)) continue;
       s.typed.push({ ts, text }); s.askedAt = ts;
       continue;

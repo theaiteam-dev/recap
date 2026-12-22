@@ -12,14 +12,14 @@ export const CARRY_HEADING = "## Carried from earlier sessions (older: where a n
 
 export const USER_MESSAGES = 10;
 export const ASSISTANT_MESSAGES = 10;
-const USER_CLIP = 1200;
+export const USER_CLIP = 1200;
 const ASSISTANT_CLIP = 3000;
 /** Budget for the assistant section; older messages are dropped past it, never below five. */
 const ASSISTANT_BUDGET = 32_000;
 
-function stamp(ts: string): string { return ts ? `[${ts.slice(0, 10)} ${ts.slice(11, 16)}Z]` : "[no time]"; }
-function clip(text: string, n: number): string { const t = text.trim(); return t.length <= n ? t : `${t.slice(0, n)} …[clipped]`; }
-function oneLine(text: string): string { return text.replace(/\s*\n\s*/g, " "); }
+export function stamp(ts: string): string { return ts ? `[${ts.slice(0, 10)} ${ts.slice(11, 16)}Z]` : "[no time]"; }
+export function clip(text: string, n: number): string { const t = text.trim(); return t.length <= n ? t : `${t.slice(0, n)} …[clipped]`; }
+export function oneLine(text: string): string { return text.replace(/\s*\n\s*/g, " "); }
 
 export interface RepoState { branch: string; status: string; unpushed: string }
 
@@ -36,13 +36,20 @@ export function repoState(cwd: string): RepoState {
   return { branch, status, unpushed: git("log", "--oneline", "-10", "@{upstream}..HEAD") };
 }
 
-export interface NoteInput { session: Session; transcriptPath: string; cwd: string; repo: RepoState; now: string }
+export interface NoteInput {
+  session: Session; transcriptPath: string; cwd: string; repo: RepoState; now: string;
+  /** Files with the user's earlier decisions (decide.ts), newest session first. */
+  decisions?: string[];
+}
 
-export function buildNote({ session: s, transcriptPath, cwd, repo, now }: NoteInput): string {
+export function buildNote({ session: s, transcriptPath, cwd, repo, now, decisions = [] }: NoteInput): string {
   const out: string[] = [];
   out.push("# Recap of the previous context", "");
   out.push(`Working directory: ${cwd}.${repo.branch ? ` Branch: ${repo.branch}.` : ""} Note written ${stamp(now)}.`, "");
   out.push(`The full transcript of the previous context is at ${transcriptPath} (JSONL). If you need a detail this note does not give (an exact figure, an earlier decision, a command's output), grep that file for it rather than guessing or redoing the work.`, "");
+  if (decisions.length) {
+    out.push(`What the user decided before the messages below is in ${decisions.map((f) => `\`${f}\``).join(", then for the sessions before this one ")}. Read ${decisions.length > 1 ? "these files" : "this file"} before you continue the work.`, "");
+  }
 
   const first = s.typed.find((t) => !t.text.startsWith("/"));
   if (first && !s.typed.slice(-USER_MESSAGES).includes(first)) {

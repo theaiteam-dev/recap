@@ -2,7 +2,7 @@
 
 When the prompt cache goes cold, don't reopen the whole season. Start the next episode with a cold open.
 
-Recap is a set of Claude Code hooks. After every turn it writes a short recap of the session from the transcript, with no model call. Before the prompt cache expires, or when the context grows past a size limit, it can clear the session, and the next session starts from the recap instead of the full history.
+Recap is a set of Claude Code hooks. After every turn it writes a short recap of the session from the transcript, with no model call (one optional part, [earlier decisions](#earlier-decisions-off-by-default), uses one). Before the prompt cache expires, or when the context grows past a size limit, it can clear the session, and the next session starts from the recap instead of the full history.
 
 Why: when a long session sits idle past the cache lifetime, the next prompt pays to cache the whole context again. Clearing costs nothing until the next prompt, and the recap is a few thousand tokens.
 
@@ -38,6 +38,21 @@ In a replay of 39 sessions cut at 200k tokens, a blind judge scored continuation
 A session that started from a recap ends its own recap with that recap ([#28](https://github.com/theaiteam-dev/recap/issues/28)), so a fact survives more than one clear: session C loads B's recap, which still holds A's. The section's heading says how to read it: `## Carried from earlier sessions (older: where a newer message above says otherwise, the newer one holds)`. Recap does not look for conflicting values itself.
 
 The section holds one block per earlier session, newest first, each headed `### Carried session <id>, ended <time>`. A loaded recap's own carried blocks come along, up to 3 sessions back. Whole blocks are dropped, oldest first, until the section is 20,000 characters or less. A newest block over 20,000 characters on its own is shortened the way a long recap is (below) and ends with a line naming its full copy in `loaded/`. The block's text comes from `loaded/<session>.md`, the exact recap the session started from. The ledger's `stop` line records `carried_hops` (blocks) and `carried_chars` (the section's length), both 0 when the session loaded nothing.
+
+### Earlier decisions (off by default)
+
+The recap shows the user's last ten messages. With `RECAP_DECISIONS=1`, a long session also gets a list of what the user decided before those, in the user's own words ([#34](https://github.com/theaiteam-dev/recap/issues/34)). This is the only part of recap that calls a model, and it does so through your own Claude login.
+
+It runs in a herdr pane or T3 thread once the session's context has reached `RECAP_DECISIONS_MIN` (150k) at any point, a later compaction included, and the user has typed more than ten messages. The Stop hook starts it in the background and never waits for it. It runs again each time five more messages have left the last ten.
+
+1. A script splits the older messages into lines with ids. Text the user pasted, slash commands, and messages from other agents or scheduled tasks are left out.
+2. Haiku picks the ids of lines that may hold a decision. It sees the part of the agent's message each line answers.
+3. Haiku then keeps each picked idea or cuts it as finished, replaced by a later idea, or not a decision. An idea it gives no clear answer for stays.
+4. The script copies the text of what is left. The model never writes any of it.
+
+The list is `sessions/<session>.decisions.md` under the data directory. The recap's header names it, along with the lists of up to 3 sessions before it, and tells the new session to read it. Older messages the list does not cover yet are in the same file word for word, up to 20,000 characters, so the file is complete while the model runs and when a call fails. What was cut is in `sessions/<session>.decisions-cut.md`, each with the reason.
+
+On four long threads, three runs each, it kept 34 of 36 decisions that the last ten messages do not cover. A run takes about 20 to 60 seconds and costs roughly 1 to 2 cents at API prices.
 
 ### Long recaps
 
@@ -162,12 +177,15 @@ After a clear it shows what the previous context was doing until the first promp
 | `RECAP_DIR` | `~/.cache/recap` | Where recaps, pane records and the ledger are kept. |
 | `RECAP_SPLIT` | unset | `1` assigns each chain of sessions to clear or control, for measuring. |
 | `RECAP_T3_SIZE_DELAY_MIN` | `10` | Minutes after the turn at which a T3 thread's size trigger fires. |
+| `RECAP_DECISIONS` | unset | `1` lists the user's earlier decisions in long sessions. Sends the user's messages and parts of the agent's replies to Haiku through your Claude login. |
+| `RECAP_DECISIONS_MIN` | `150000` | Highest context a session must have reached before the list is made. |
 | `RECAP_IDLE_DELAY_S` | unset | Test only. Fires the idle trigger this many seconds after the turn instead of 5 minutes before the cache expires. The size trigger keeps its delay. |
 | `RECAP_T3_BIN` | `t3` | Test only. The T3 Code CLI to run; the unit tests point it at a stub. |
+| `RECAP_CLAUDE` | `claude` | The Claude Code CLI the decision list runs. Set it to a full path if the hooks do not have `claude` on their `PATH`. |
 
 ## Files and privacy
 
-Everything stays on your machine. Under the data directory: `sessions/` holds each session's recap and state, `panes/` maps herdr panes and T3 threads (`t3--<thread>`) to sessions, `loaded/` holds the recap a cleared session started from, and `ledger.jsonl` records every decision. Recaps contain your conversation text, so treat the directory like your transcripts.
+Everything stays on your machine, unless you turn on `RECAP_DECISIONS`: that sends the user's messages and parts of the agent's replies to Haiku through your Claude login. Under the data directory: `sessions/` holds each session's recap and state, `panes/` maps herdr panes and T3 threads (`t3--<thread>`) to sessions, `loaded/` holds the recap a cleared session started from, and `ledger.jsonl` records every decision. Recaps contain your conversation text, so treat the directory like your transcripts.
 
 ### Ledger
 
@@ -194,7 +212,7 @@ It runs the same checks as the hook (eligibility and the T3 own-session check) b
 bun bin/recap.ts note <transcript.jsonl>   # print the recap for any transcript
 ```
 
-`stop`, `session-start` and `prompt` are the hooks; `fire` is scheduled by the Stop hook, and `stop-late` is started by it when the turn's reply was not on disk yet.
+`stop`, `session-start` and `prompt` are the hooks; `fire` is scheduled by the Stop hook, and `stop-late` is started by it when the turn's reply was not on disk yet. `decide` is started by it to list the user's earlier decisions.
 
 ## Known limits
 
@@ -205,6 +223,9 @@ bun bin/recap.ts note <transcript.jsonl>   # print the recap for any transcript
 - T3 does not show the loader's SessionStart `systemMessage` after a CLI clear, and drops a Stop hook's `systemMessage` on purpose, so a T3 thread gets no "recap ready" or "recap loaded" notice yet.
 - T3's own idle compaction can act on the same thread; set it to "never" when Recap clears T3 threads.
 - A pane record can outlive its session. Start a fresh `claude` in a pane that held an earlier session, `/clear` before any turn of the new session ends, and the loader loads the earlier session's recap. The "Loaded recap from Dec 12 17:00: ..." message names the recap's date and summary, so an old, unrelated recap is visible. A fix needs a SessionStart hook for `startup` and `resume` that writes the new session into the record.
+- The decision list can miss a decision, most often one phrased as a question. In long threads it also keeps some finished items.
+- A message sent through T3's tools or CLI counts as the user's, in the recap and in the decision list, even when an agent sent it: T3's note does not say who did.
+- The decision list is outside the project, so a new session that asks before reading files elsewhere asks once for it.
 - A manual `/clear` loads whatever recap exists. If the last turn was interrupted, the recap is one turn behind; the mod's status line shows this before the clear.
 - A headless `claude -p` run inside a pane reports its own session id to herdr, which blocks the clear until the pane reports again.
 - In a T3 thread every Stop and every load reads T3's state database (T3 0.1.16 schema). If a T3 update changes that schema, recap does nothing in T3 threads and logs `t3 state unreadable`.

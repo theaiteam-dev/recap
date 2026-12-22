@@ -6,6 +6,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { type Carried, composeNote } from "./carry.ts";
 import { coldPrompt, recapCurrent, typedByUser } from "./cold.ts";
+import { decisionFiles, decisionsOn, prepare } from "./decide.ts";
 import { DIR } from "./env.ts";
 import { notify, paneAgent, paneBoxEmpty, sendClear } from "./herdr.ts";
 import { idleNotice, MARGIN_MIN, minutesLeft, plan, type Timer } from "./idle.ts";
@@ -25,6 +26,8 @@ const num = (name: string, fallback: number) => { const v = Number(process.env[`
 const SIZE = num("SIZE", 200_000);
 /** Context above which an idle session is cleared before its cache expires. */
 const IDLE_MIN = num("IDLE_MIN", 100_000);
+/** Peak context from which RECAP_DECISIONS=1 lists the user's earlier decisions. */
+const DECISIONS_MIN = num("DECISIONS_MIN", 150_000);
 /** Test only: fire the idle trigger this many seconds after the turn instead of shortly before the cache expires. */
 const IDLE_DELAY_S = num("IDLE_DELAY_S", 0);
 /** Minutes after the turn at which a T3 thread's size trigger fires. T3 gives no focus signal, so this leaves time to read the reply. */
@@ -63,7 +66,7 @@ function replied(s: Session): boolean {
  * from its copy in loaded/, which nothing rewrites. Returns what was carried, for the ledger.
  */
 function writeNote(state: SessionState, s: Session): Carried {
-  const own = buildNote({ session: s, transcriptPath: state.transcript, cwd: state.cwd, repo: repoState(state.cwd), now: new Date().toISOString() });
+  const own = buildNote({ session: s, transcriptPath: state.transcript, cwd: state.cwd, repo: repoState(state.cwd), now: new Date().toISOString(), ...(decisionsOn() ? { decisions: decisionFiles(state.sessionId) } : {}) });
   const copy = loadedNote(state.sessionId);
   const loaded = existsSync(copy) ? { from: readLoaded(state.sessionId)?.from ?? "unknown", text: readFileSync(copy, "utf8"), path: copy } : null;
   const { note, carried } = composeNote(own, loaded);
@@ -136,6 +139,13 @@ function schedule(state: SessionState, reason: "size" | "idle", delaySeconds: nu
   child.unref();
   log("schedule", { session: state.sessionId, reason, delaySeconds: Math.round(delaySeconds), context: state.context });
   return child.pid ?? 0;
+}
+
+/** Starts `recap decide` for the session, detached: the model takes up to a minute or two. */
+function startDecide(sessionId: string): void {
+  const child = spawn("bun", [BIN, "decide", sessionId], { detached: true, stdio: "ignore", env: { ...process.env, RECAP_DIR: DIR } });
+  child.on("error", (error) => log("error", { command: "decide", session: sessionId, message: error.message }));
+  child.unref();
 }
 
 /** How long the Stop hook itself waits for the turn's reply to reach the transcript. RECAP_REPLY_WAIT_MS: test only. */
@@ -248,8 +258,14 @@ function finishStop(input: HookInput, s: Session, lastCallAt: string, lateFrom =
     ttlMinutes: s.ttlMinutes, summary: summaryLine(s), updatedAt: new Date().toISOString(), seq: (prev?.seq ?? 0) + 1,
     pending: pendingJobs(s),
   };
+  // Only a session in a pane or thread is ever loaded from its recap, so only there is a list worth a model call.
+  // The recap itself must not depend on it, so an error here is only logged.
+  let listDue = false;
+  try { listDue = decisionsOn() && Boolean(state.pane || state.thread) && prepare(state.sessionId, s, DECISIONS_MIN); }
+  catch (error) { log("error", { command: "decisions", session: state.sessionId, message: error instanceof Error ? error.message : String(error) }); }
   const carried = writeNote(state, s);
   writeSession(state);
+  if (listDue) startDecide(state.sessionId);
   cancelTrigger(prev);
   const key = paneKey();
   const held = key ? readPane(key) : null;

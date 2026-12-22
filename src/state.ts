@@ -1,11 +1,13 @@
 // Files recap keeps in its data directory (see dataDir in env.ts: RECAP_DIR, else ~/.cache/recap):
 //   sessions/<session>.md|.json   the current note and state of a live session, rewritten every turn
+//   sessions/<session>.decisions*  the user's earlier decisions in a long session, with RECAP_DECISIONS=1 (decide.ts)
 //   panes/<pane>.json             which session and note a herdr pane or T3 thread (t3--<thread>) holds, read when it is cleared
 //   loaded/<session>.md|.json     the note a cleared session started from, read by the recap-note mod
 //   ledger.jsonl                  one line per decision
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
+import type { DecisionState } from "./decide.ts";
 import { DIR } from "./env.ts";
 import { inT3, recordKey, threadKey } from "./status.ts";
 
@@ -46,6 +48,10 @@ export interface PaneState {
 export interface Loaded { from: string; summary: string; at: string; reason: string }
 
 export const sessionNote = (id: string) => join(DIR, "sessions", `${id}.md`);
+/** The user's earlier decisions (decide.ts): what a new session reads, what was left out, and the list itself. */
+export const decisionsNote = (id: string) => join(DIR, "sessions", `${id}.decisions.md`);
+export const decisionsCut = (id: string) => join(DIR, "sessions", `${id}.decisions-cut.md`);
+const decisionsFile = (id: string) => join(DIR, "sessions", `${id}.decisions.json`);
 const sessionFile = (id: string) => join(DIR, "sessions", `${id}.json`);
 export const loadedNote = (id: string) => join(DIR, "loaded", `${id}.md`);
 const loadedFile = (id: string) => join(DIR, "loaded", `${id}.json`);
@@ -76,6 +82,8 @@ function readJson<T>(path: string): T | null {
 
 export const readSession = (id: string) => readJson<SessionState>(sessionFile(id));
 export const writeSession = (s: SessionState) => write(sessionFile(s.sessionId), JSON.stringify(s, null, 1));
+export const readDecisions = (id: string) => readJson<DecisionState>(decisionsFile(id));
+export const writeDecisions = (id: string, d: DecisionState) => write(decisionsFile(id), JSON.stringify(d, null, 1));
 export const readPane = (key: string) => readJson<PaneState>(paneFile(key));
 export const writePane = (key: string, p: PaneState) => write(paneFile(key), JSON.stringify(p, null, 1));
 export const readLoaded = (id: string) => readJson<Loaded>(loadedFile(id));

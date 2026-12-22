@@ -115,6 +115,7 @@ test("a prompt counts as typed by the user only when the source says user, or no
   expect(typedByUser("sdk", "fix it", { CLAUDE_CODE_ENTRYPOINT: "sdk-ts" })).toBe(false);
   expect(typedByUser(undefined, "<task-notification>\n<task-id>a</task-id>\n</task-notification>")).toBe(false);
   expect(typedByUser(undefined, "<teammate-message teammate_id=\"x\">hi</teammate-message>")).toBe(false);
+  expect(typedByUser("sdk", "Another Claude session sent a message:\n<teammate-message teammate_id=\"x\">hi</teammate-message>", t3)).toBe(false);
   expect(typedByUser(undefined, "<agent-message from=\"x\">hi</agent-message>")).toBe(false);
   expect(typedByUser(undefined, "<cross-session-message from=\"x\">hi</cross-session-message>")).toBe(false);
   expect(typedByUser(undefined, "<channel source=\"x\">hi</channel>")).toBe(false);

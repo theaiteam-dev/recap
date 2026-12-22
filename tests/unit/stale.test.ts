@@ -79,6 +79,18 @@ test("a reply that lands after the hook's read gets the new turn's context and c
   expect(note).toContain("CARRIED-FROM-EARLIER");
 });
 
+test("the hook also waits for the reply to another session's message", async () => {
+  const id = `stale-other-session-${process.pid}`;
+  const path = join(tmp(), "t.jsonl");
+  writeFileSync(path, [typed("first question", iso(70_000)), reply("first answer", iso(60_000), 184_809),
+    typed("Another Claude session sent a message:\n<teammate-message teammate_id=\"x\">done</teammate-message>", iso(1000))].map((e) => JSON.stringify(e)).join("\n"));
+  await stop({ session_id: id, transcript_path: path, cwd: tmp() });
+  expect(events(id, "stop")).toHaveLength(0);
+  expect(events(id, "stale read")).toHaveLength(1);
+  append(path, reply("second answer", iso(), 186_238));
+  expect((await until(id, "stop"))[0]).toMatchObject({ context: 186_238 });
+});
+
 test("a reply that never lands: after the wait the recap is written once from what is on disk, the call taken as made at the hook", async () => {
   process.env.RECAP_STALE_WAIT_MS = "500";
   const id = `stale-never-${process.pid}`;

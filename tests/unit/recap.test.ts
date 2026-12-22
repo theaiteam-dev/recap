@@ -38,6 +38,21 @@ test("typed messages keep pasted content and slash commands, and drop wrappers a
   expect(s.hasTypedPrompt).toBe(true);
 });
 
+test("messages from other sessions are not the user's, but still ask for a reply", () => {
+  const tag = "<teammate-message teammate_id=\"review\" color=\"red\">\nDone.\n</teammate-message>";
+  const last = user(`Another Claude session sent a message:\n${tag}`);
+  const s = parseTranscript(transcript([
+    user("first request"),
+    user(tag),
+    user("<agent-message from=\"x\">hi</agent-message>"),
+    user("<cross-session-message from=\"x\">hi</cross-session-message>"),
+    user("Another Claude session sent a message: what does that line mean?"),
+    last,
+  ]));
+  expect(s.typed.map((t) => t.text)).toEqual(["first request", "Another Claude session sent a message: what does that line mean?"]);
+  expect(s.askedAt).toBe(last.timestamp);
+});
+
 test("context, call time and cache lifetime come from the last main-thread call", () => {
   const s = parseTranscript(transcript([
     user("go"),

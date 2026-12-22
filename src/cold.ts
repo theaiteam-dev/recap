@@ -31,7 +31,7 @@ const T3_PREFIX = /^\[T3 Code: [^\]\n]*\]\n\n?/;
 export const stripT3Prefix = (prompt: string) => prompt.replace(T3_PREFIX, "");
 
 /** Tags Claude Code wraps around turns it sends itself: background task reports, teammate, agent, session and channel messages. */
-const HARNESS_TAG = /^\s*<(task-notification|teammate-message|agent-message|cross-session-message|channel|scheduled-task|local-command-|system-reminder)[\s>]/;
+const HARNESS_TAG = /^\s*(?:Another Claude session sent a message:\s*)?<(task-notification|teammate-message|agent-message|cross-session-message|channel|scheduled-task|local-command-|system-reminder)[\s>]/;
 
 /**
  * Whether a person typed the prompt. UserPromptSubmit also runs for /loop and scheduled wakeups,

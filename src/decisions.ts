@@ -15,6 +15,8 @@ import type { Said, Session, Typed } from "./transcript.ts";
 export const REFRESH = 5;
 /** The most characters of older messages shown word for word (all of them until a list exists). */
 const VERBATIM_MAX = 20_000;
+/** The most of one message, pasted text aside, that is split into lines. */
+const MESSAGE_MAX = 20_000;
 
 export type Kind = "RULE" | "OPEN" | "PREF";
 export interface Idea { id: string; ts: string; text: string; answers?: string }
@@ -24,7 +26,8 @@ export interface Decisions { kept: Kept[]; cut: Cut[] }
 
 export type Ask = (system: string, input: string) => Promise<string>;
 
-interface Line { id: string; msg: number; text: string; num?: string | undefined }
+/** `raw`: the text as typed, its number included. `num`: the question it answers. */
+interface Line { id: string; msg: number; text: string; raw: string; num?: string | undefined }
 
 /** Typed messages that are not the user's words: another T3 thread's agent, or a scheduled task (withoutT3Note). */
 const NOT_THE_USER = /^\[from (T3 thread|a T3 scheduled task)/;
@@ -32,7 +35,10 @@ const NOT_THE_USER = /^\[from (T3 thread|a T3 scheduled task)/;
 /** Text a person pasted in is not their decision; it is only marked. */
 const withoutPaste = (text: string) => text.replace(/<pasted_content[\s\S]*?<\/pasted_content[^>]*>/g, "[pasted text]").trim();
 
-const usersWords = (t: Typed) => !t.text.startsWith("/") && !NOT_THE_USER.test(t.text) && withoutPaste(t.text) !== "[pasted text]";
+/** "/model opus", but not a message that starts with a file path. */
+const SLASH_COMMAND = /^\/[\w:-]+(\s|$)/;
+
+const usersWords = (t: Typed) => !SLASH_COMMAND.test(t.text) && !NOT_THE_USER.test(t.text) && withoutPaste(t.text) !== "[pasted text]";
 
 /** The user's messages older than the ones the recap shows, without slash commands. */
 export function olderMessages(s: Session): Typed[] {
@@ -43,20 +49,20 @@ export function olderMessages(s: Session): Typed[] {
 export const notCovered = (s: Session, through: string): Typed[] => olderMessages(s).filter((t) => t.ts > through);
 
 /** A line that is only paths or links says nothing by itself. */
-const ONLY_LINKS = /^((\/|https?:)\S+(\s+and)?\s*)+$/i;
+const ONLY_LINKS = /^(?:(?:\/|https?:)\S+(?:\s+and)?(?:\s+|$))+$/i;
 
 /** The older messages as lines with ids (`message.line`), with the number of the question a line answers. */
 export function splitLines(s: Session): Line[] {
   const older = olderMessages(s);
-  // The same message sent twice counts once, the later time.
+  // A long message sent twice counts once, the later time. A repeated "yes, do that" answers something else.
   const last = new Map(older.map((t) => [t.text, t]));
   const lines: Line[] = [];
   s.typed.forEach((t, i) => {
-    if (!older.includes(t) || last.get(t.text) !== t) return;
-    const text = withoutPaste(t.text).slice(0, 4000);
+    if (!older.includes(t) || (t.text.length >= 40 && last.get(t.text) !== t)) return;
+    const text = withoutPaste(t.text).slice(0, MESSAGE_MAX);
     if (ONLY_LINKS.test(text)) return;
     // "1. yes 2) no": mark each number, then split at numbers, sentence ends and line breaks.
-    const marked = text.replace(/(^|[.!?]\s+|\n)(\d{1,2})[.:)]\s+/g, "$1\u0001$2\u0002");
+    const marked = text.replace(/(^|[.!?]\s+|\n)(\d{1,2})[.:)]\s+/g, (_, lead: string, n: string) => `${lead}\u0001${n}\u0002`);
     let num: string | undefined;
     let k = 0;
     for (const raw of marked.split(/(?=\u0001)|(?<=[.!?])\s+|\n+/)) {
@@ -64,8 +70,9 @@ export function splitLines(s: Session): Line[] {
       if (head) num = head[1];
       const line = raw.replace(/^\u0001\d+\u0002/, "").trim();
       if (!line) continue;
-      const inline = /\b(?:on|for|option|item|number)\s#?(\d{1,2})\b(?!\s?(mm|min|hours|days))/i.exec(line)?.[1];
-      lines.push({ id: `${i + 1}.${++k}`, msg: i, text: line, num: inline ?? num });
+      // "On 5, merge it", "option 2". Not "yes, for 2 weeks".
+      const inline = (/^(?:on|for)\s#?(\d{1,2})(?=[:),]|\.?$)/i.exec(line) ?? /\b(?:option|item|number)\s#?(\d{1,2})\b/i.exec(line))?.[1];
+      lines.push({ id: `${i + 1}.${++k}`, msg: i, text: line, raw: head ? `${head[1]}. ${line}` : line, num: inline ?? num });
     }
   });
   return lines;
@@ -129,18 +136,26 @@ function replyTo(s: Session, msg: number): string {
   return s.said.filter((a) => a.ts > s.typed[msg]!.ts && a.ts < next).at(-1)?.text ?? "";
 }
 
-/** Pass 1's answer as groups of lines. An unknown id is ignored; a range that is backwards or crosses messages keeps its first line. */
+/**
+ * Pass 1's answer as groups of lines. An unknown id is ignored; a range that is backwards or crosses
+ * messages keeps its first line. A group is split where a line is already used or answers another number,
+ * so joined text always stood together.
+ */
 export function parsePicks(out: string, lines: Line[]): Line[][] {
   const at = new Map(lines.map((l, i) => [l.id, i]));
   const used = new Set<string>();
   const groups: Line[][] = [];
-  for (const m of out.matchAll(/^\s*(?:[-*] )?(\d+\.\d+)(?:\s*[-–]\s*(\d+\.\d+))?/gm)) {
+  for (const m of out.matchAll(/^[\s*`-]*(\d+\.\d+)(?:[`*]*[ \t]*[-–][ \t]*[`*]*(\d+\.\d+))?/gm)) {
     const a = at.get(m[1]!);
     if (a === undefined) continue;
     let b = at.get(m[2] ?? m[1]!) ?? a;
     if (b < a || lines[a]!.msg !== lines[b]!.msg) b = a;
-    const group = lines.slice(a, b + 1).filter((l) => !used.has(l.id));
-    for (const l of group) used.add(l.id);
+    let group: Line[] = [];
+    for (const l of lines.slice(a, b + 1)) {
+      const free = !used.has(l.id);
+      if (group.length && (!free || l.num !== group[0]!.num)) { groups.push(group); group = []; }
+      if (free) { group.push(l); used.add(l.id); }
+    }
     if (group.length) groups.push(group);
   }
   return groups.sort((x, y) => at.get(x[0]!.id)! - at.get(y[0]!.id)!);
@@ -152,7 +167,7 @@ type Verdict = { kind: Kind } | { why: string };
 export function parseVerdicts(out: string, groups: Line[][]): Verdict[] {
   const said = new Map<string, Verdict>();
   const index = (id: string) => groups.findIndex((g) => g.some((l) => l.id === id));
-  for (const m of out.matchAll(/^\s*(?:[-*] )?(\d+\.\d+)\S*\s+(CUT|KEEP)\s+(\w+)(.*)$/gm)) {
+  for (const m of out.matchAll(/^[\s*`-]*(\d+\.\d+)\S*\s+(CUT|KEEP)\s+(\w+)(.*)$/gm)) {
     const i = index(m[1]!);
     if (i < 0) continue;
     const id = groups[i]![0]!.id;
@@ -168,16 +183,18 @@ export function parseVerdicts(out: string, groups: Line[][]): Verdict[] {
 
 const ANSWER = /^(yes|yeah|yep|ok|okay|sure|no|nah|go|do|agreed|makes sense|sounds|i like it|let'?s|on \d|we should (fix|stamp|do) (this|that|it)|we can|we will|\d\w?\.)\b/i;
 /** Whether a short line says little without the text it answers. */
-const needsAnswered = (text: string) => text.length < 100 && (ANSWER.test(text) || (text.length < 60 && /\b(this|that|it|those|these)\b/i.test(text)));
+const needsAnswered = (raw: string, text = raw.replace(/^\d+\. /, "")) => text.length < 100 && (ANSWER.test(text) || (text.length < 60 && /\b(this|that|it|those|these)\b/i.test(text)));
 
 /** Runs both passes over the user's older messages. */
 export async function extract(s: Session, ask: Ask): Promise<Decisions> {
   const lines = splitLines(s);
   if (!lines.length) return { kept: [], cut: [] };
   const groups = parsePicks(await ask(PICK, pickInput(s, lines)), lines);
-  if (!groups.length) return { kept: [], cut: [] };
+  // A long session with nothing at all to pick is far less likely than an answer that could not be read.
+  // As a failure it keeps the last list and the messages word for word.
+  if (!groups.length) throw new Error("no line ids in the first answer");
   const ideas = groups.map((g) => ({
-    id: g[0]!.id, ts: s.typed[g[0]!.msg]!.ts, text: g.map((l) => l.text).join(" "),
+    id: g[0]!.id, ts: s.typed[g[0]!.msg]!.ts, text: g.map((l) => l.raw).join(" "),
     context: answered(before(s, g[0]!.msg), g.find((l) => l.num)?.num), reply: replyTo(s, g[0]!.msg).slice(0, 300),
   }));
   const out = await ask(SORT, ideas.map((i) => `[agent said] ${i.context}\n${i.id} User: ${i.text}\n[agent replied] ${i.reply}`).join("\n\n"));

@@ -160,14 +160,14 @@ test("lines: numbered answers, pasted text, repeats, slash commands and other ag
 });
 
 test("picks: unknown ids are ignored, and a range that is backwards or crosses messages keeps its first line", () => {
-  const lines = ["1.1", "1.2", "1.3", "2.1"].map((id) => ({ id, msg: Number(id[0]) - 1, text: id }));
+  const lines = ["1.1", "1.2", "1.3", "2.1"].map((id) => ({ id, msg: Number(id[0]) - 1, text: id, raw: id }));
   expect(parsePicks("2.1\n9.9\n1.1-1.2\n1.2", lines).map((g) => g.map((l) => l.id))).toEqual([["1.1", "1.2"], ["2.1"]]);
   expect(parsePicks("1.3-2.1", lines).map((g) => g.map((l) => l.id))).toEqual([["1.3"]]);
   expect(parsePicks("1.3-1.1", lines).map((g) => g.map((l) => l.id))).toEqual([["1.3"]]);
 });
 
 test("verdicts: an idea stays without an answer, or when it is replaced by nothing later", () => {
-  const groups = [[1, 1], [2, 1], [3, 1], [4, 1]].map(([m, l]) => [{ id: `${m}.${l}`, msg: m! - 1, text: `idea ${m}` }]);
+  const groups = [[1, 1], [2, 1], [3, 1], [4, 1]].map(([m, l]) => [{ id: `${m}.${l}`, msg: m! - 1, text: `idea ${m}`, raw: `idea ${m}` }]);
   expect(parseVerdicts("1.1 CUT replaced BY 3.1\n2.1 CUT replaced BY 1.1\n3.1 KEEP RULE", groups)).toEqual([
     { why: "replaced by: idea 3" }, { kind: "PREF" }, { kind: "RULE" }, { kind: "PREF" },
   ]);
@@ -180,9 +180,49 @@ test("a short answer is shown with the text it answers", async () => {
   const s = parseTranscript(path);
   const asked: string[] = [];
   const list = await extract(s, async (_, input) => { asked.push(input); return asked.length === 1 ? "2.1" : "2.1 KEEP PREF"; });
-  expect(list.kept).toMatchObject([{ text: "yes, do that", answers: "1. Should the export keep the old names?" }]);
-  expect(asked[1]).toContain("[agent said] 1. Should the export keep the old names?\n2.1 User: yes, do that\n[agent replied] ok");
-  expect(renderDecisions(list, [], "/cut")).toContain(`yes, do that (answering: "1. Should the export keep the old names?")`);
+  expect(list.kept).toMatchObject([{ text: "1. yes, do that", answers: "1. Should the export keep the old names?" }]);
+  expect(asked[1]).toContain("[agent said] 1. Should the export keep the old names?\n2.1 User: 1. yes, do that\n[agent replied] ok");
+  expect(renderDecisions(list, [], "/cut")).toContain(`1. yes, do that (answering: "1. Should the export keep the old names?")`);
+});
+
+test("an answer without readable ids is a failure: the last list and the messages stay", async () => {
+  const id = `dec-unreadable-${process.pid}`;
+  const path = transcript([RULE, "merge 12", ...filler(10)]);
+  await hook(id, path);
+  await ran(id);
+  process.env.CLAUDE_STUB_PICK = "I cannot help with that.";
+  for (const m of filler(5, 20)) more(path, m);
+  await hook(id, path);
+  expect((await ran(id, 2))[1]).toMatchObject({ failed: "no line ids in the first answer" });
+  const after = readFileSync(decisionsNote(id), "utf8");
+  expect(after).toContain(RULE);
+  expect(after).toContain("filler message 5");
+});
+
+test("ids in markdown are read, and a group splits at a line already used or another number", () => {
+  const line = (id: string, num?: string) => ({ id, msg: 0, text: id, raw: id, num });
+  const ids = (out: string, lines: ReturnType<typeof line>[]) => parsePicks(out, lines).map((g) => g.map((l) => l.id));
+  const lines = [line("1.1"), line("1.2"), line("1.3")];
+  expect(ids("**1.1**\n- `1.2`", lines)).toEqual([["1.1"], ["1.2"]]);
+  expect(ids("1.2\n1.1-1.3", lines)).toEqual([["1.1"], ["1.2"], ["1.3"]]);
+  expect(ids("1.1-1.2", [line("1.1", "1"), line("1.2", "2")])).toEqual([["1.1"], ["1.2"]]);
+});
+
+test("lines: only a real reference counts as an item number, short repeats and long messages stay whole", () => {
+  const s = parseTranscript(transcript([
+    "Yes, do that for 2 weeks", "On 5, merge away", "go with option 3 for 2 people", "Yes, do that for 2 weeks",
+    "/Users/me/shot.png shows the old header. Never use it.", `${"word ".repeat(900)}\nNever deploy on Friday.`, ...filler(10),
+  ]));
+  const lines = splitLines(s);
+  expect(lines.slice(0, 6).map((l) => [l.id, l.num ?? ""])).toEqual([["1.1", ""], ["2.1", "5"], ["3.1", "3"], ["4.1", ""], ["5.1", ""], ["5.2", ""]]);
+  expect(lines.at(-1)!.text).toBe("Never deploy on Friday.");
+});
+
+test("a message of links with many parts is checked quickly", () => {
+  const s = parseTranscript(transcript([`https://${"a/https:b/".repeat(1000)} look at this`, ...filler(10)]));
+  const start = performance.now();
+  expect(splitLines(s)).toHaveLength(1);
+  expect(performance.now() - start).toBeLessThan(500);
 });
 
 test("a run that never ended stops counting as in progress", () => {

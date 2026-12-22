@@ -74,7 +74,7 @@ export const askClaude: Ask = (system, input) => new Promise((resolve, reject) =
   for (const k of ["T3CODE_THREAD_ID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_PLUGIN_DIRS", "HERDR_PANE_ID"]) delete env[k];
   const child = spawn(process.env.RECAP_CLAUDE || "claude", [
     "-p", "--model", MODEL, "--tools", "", "--setting-sources", "", "--no-session-persistence", "--system-prompt", system, "--output-format", "json",
-  ], { cwd: DIR, env, stdio: ["pipe", "pipe", "ignore"], timeout: CALL_MAX_MS });
+  ], { cwd: DIR, env, stdio: ["pipe", "pipe", "ignore"], timeout: CALL_MAX_MS, killSignal: "SIGKILL" });
   let out = "";
   child.stdout.on("data", (d: Buffer) => { out += d.toString(); });
   child.on("error", reject);

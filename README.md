@@ -224,6 +224,7 @@ bun bin/recap.ts note <transcript.jsonl>   # print the recap for any transcript
 - T3's own idle compaction can act on the same thread; set it to "never" when Recap clears T3 threads.
 - A pane record can outlive its session. Start a fresh `claude` in a pane that held an earlier session, `/clear` before any turn of the new session ends, and the loader loads the earlier session's recap. The "Loaded recap from Dec 12 17:00: ..." message names the recap's date and summary, so an old, unrelated recap is visible. A fix needs a SessionStart hook for `startup` and `resume` that writes the new session into the record.
 - The decision list can miss a decision, most often one phrased as a question. In long threads it also keeps some finished items.
+- A message sent through T3's tools or CLI counts as the user's, in the recap and in the decision list, even when an agent sent it: T3's note does not say who did.
 - The decision list is outside the project, so a new session that asks before reading files elsewhere asks once for it.
 - A manual `/clear` loads whatever recap exists. If the last turn was interrupted, the recap is one turn behind; the mod's status line shows this before the clear.
 - A headless `claude -p` run inside a pane reports its own session id to herdr, which blocks the clear until the pane reports again.

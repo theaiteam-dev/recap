@@ -73,7 +73,7 @@ export function inParts(preamble: string, note: string, path: string, of: number
   let pieces = cut(note);
   if (pieces.length > of) pieces = cut(note, ROOM, true);
   const split = pieces.length > of;
-  for (let budget = ROOM * of; pieces.length > of; budget -= 500) pieces = cut(fitRecap("", note, path, budget).context);
+  for (let budget = ROOM * of; pieces.length > of; budget -= 500) pieces = cut(fitRecap("", note, path, budget).context, ROOM, true);
 
   const n = pieces.length;
   const parts = pieces.map((text, i) => (i === 0

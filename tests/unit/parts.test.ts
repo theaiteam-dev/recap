@@ -68,7 +68,7 @@ describe("inParts", () => {
     const r = inParts("PRE", recap(30), PATH, 4);
     expect(r.split).toBe(true);
     expect(r.parts.length).toBeLessThanOrEqual(4);
-    expect(r.parts.length).toBeGreaterThanOrEqual(3);
+    expect(r.sent).toBeGreaterThan(30_000); // the room is used
     for (const p of r.parts) expect(p.length).toBeLessThanOrEqual(9500);
     expect(r.parts.join("")).toContain("end29.");
     expect(r.parts.at(-1)).toContain("Older detail is in `/data/loaded/new.md`");

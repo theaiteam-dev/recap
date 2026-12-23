@@ -56,7 +56,13 @@ On four long threads, three runs each, it kept 34 of 36 decisions that the last 
 
 ### Long recaps
 
-Claude Code caps a hook's `additionalContext` at 10,000 characters. Over that, it saves the text to a file and gives the model only the path and a 2,000-character preview ([#25](https://github.com/theaiteam-dev/recap/issues/25)). So when the loader's full string (its one-paragraph preamble plus the recap) is over 9,500 characters, the loader sends a shortened recap instead, at most 9,500 characters. It keeps, in this order:
+Claude Code caps a hook's `additionalContext` at 10,000 characters. Over that, it saves the text to a file and gives the model only the path and a 2,000-character preview ([#25](https://github.com/theaiteam-dev/recap/issues/25)). The cap applies to each hook by itself, so the settings list several `SessionStart` hooks, `session-start 1/4` to `session-start 4/4`, and a recap over 9,500 characters goes out in as many parts as it needs, each at most 9,500 characters.
+
+- Claude Code runs the hooks at the same time. Hook 1 loads the recap, cuts it between messages, prints the first part and leaves the others in `parts/`. The other hooks wait for theirs, up to 8 seconds, and delete the file as they take it.
+- Each part says which it is, counting only the parts in use ("part 2 of 3"), since they can arrive in any order. Part 1 names the full recap in `loaded/`.
+- A hook with nothing to send prints nothing and exits normally. So a short recap comes from hook 1 alone, and nothing is added when no recap loads.
+
+A recap too long for all the hooks together is shortened until it fits. It keeps, in this order:
 
 1. the header: working directory, branch, transcript path and the first request;
 2. the state: `git status` and unpushed commits, the last test or build, work not reported finished, files edited, and issues and pull requests opened;
@@ -64,7 +70,7 @@ Claude Code caps a hook's `additionalContext` at 10,000 characters. Over that, i
 4. the files read, if there is room;
 5. the blocks carried from earlier sessions, newest first, whole blocks only, while they fit, under the section's heading. An older block never goes in without the newer ones. The last line names each block left out by session and end time ("carried session <id> (ended 2026-12-16 10:05Z)"); the full recap always holds them.
 
-The last line names the full recap, `loaded/<new session>.md` under the data directory, and the time of the newest message left out: "Older detail is in `<path>`. Read it if you need the messages left out here, the newest from 2026-12-16 10:17Z." A recap that fits is sent whole, unchanged.
+The last line names the full recap, `loaded/<new session>.md` under the data directory, and the time of the newest message left out: "Older detail is in `<path>`. Read it if you need the messages left out here, the newest from 2026-12-16 10:17Z." A recap that fits is sent whole.
 
 ## How it works
 
@@ -145,11 +151,18 @@ Add the hooks to `~/.claude/settings.json`:
 {
   "hooks": {
     "Stop": [{ "hooks": [{ "type": "command", "command": "f=~/recap/bin/recap.ts; [ -f \"$f\" ] && bun \"$f\" stop || true" }] }],
-    "SessionStart": [{ "matcher": "clear|startup", "hooks": [{ "type": "command", "command": "f=~/recap/bin/recap.ts; [ -f \"$f\" ] && bun \"$f\" session-start || true" }] }],
+    "SessionStart": [{ "matcher": "clear|startup", "hooks": [
+      { "type": "command", "command": "f=~/recap/bin/recap.ts; [ -f \"$f\" ] && bun \"$f\" session-start 1/4 || true", "timeout": 10 },
+      { "type": "command", "command": "f=~/recap/bin/recap.ts; [ -f \"$f\" ] && bun \"$f\" session-start 2/4 || true", "timeout": 10 },
+      { "type": "command", "command": "f=~/recap/bin/recap.ts; [ -f \"$f\" ] && bun \"$f\" session-start 3/4 || true", "timeout": 10 },
+      { "type": "command", "command": "f=~/recap/bin/recap.ts; [ -f \"$f\" ] && bun \"$f\" session-start 4/4 || true", "timeout": 10 }
+    ] }],
     "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "f=~/recap/bin/recap.ts; [ -f \"$f\" ] && bun \"$f\" prompt || true" }] }]
   }
 }
 ```
+
+The four `SessionStart` entries share a long recap (see Long recaps). For another number of hooks, list `1/N` to `N/N`, up to 9. A single entry with plain `session-start` also works: it sends one part of at most 9,500 characters.
 
 Automatic clearing is off by default; the triggers notify instead. Turn it on with `RECAP_AUTOCLEAR=1` in the hook environment. Any other value, including `0`, leaves it off.
 
@@ -185,11 +198,11 @@ After a clear it shows what the previous context was doing until the first promp
 
 ## Files and privacy
 
-Everything stays on your machine, unless you turn on `RECAP_DECISIONS`: that sends the user's messages and parts of the agent's replies to Haiku through your Claude login. Under the data directory: `sessions/` holds each session's recap and state, `panes/` maps herdr panes and T3 threads (`t3--<thread>`) to sessions, `loaded/` holds the recap a cleared session started from, and `ledger.jsonl` records every decision. Recaps contain your conversation text, so treat the directory like your transcripts.
+Everything stays on your machine, unless you turn on `RECAP_DECISIONS`: that sends the user's messages and parts of the agent's replies to Haiku through your Claude login. Under the data directory: `sessions/` holds each session's recap and state, `panes/` maps herdr panes and T3 threads (`t3--<thread>`) to sessions, `loaded/` holds the recap a cleared session started from, `parts/` briefly holds the parts of a long recap, and `ledger.jsonl` records every decision. Recaps contain your conversation text, so treat the directory like your transcripts.
 
 ### Ledger
 
-One JSON object per line, with `at` and `event`, in `ledger.jsonl` under the data directory: `RECAP_DIR` when set, else `~/.cache/recap`. A `fire` line's `outcome` says what the trigger did: `cleared`, `notify only`, `user returned` (a turn started or ended after the trigger was scheduled, or a later session holds the pane or thread record, so it stood down; `cancelled: true` when the next Stop hook killed it while it slept), `input box not empty`, `worker thread`, `no run count`, and others. A `load` line records `chars` (the recap's length), `full` (the length of the complete string had it been sent whole), `sent` (the length actually sent) and `split` (`true` when the recap was shortened; see Long recaps). Ledgers written before v1 use two names for `user returned`: `superseded` and `turn in progress`. Count them together, for example:
+One JSON object per line, with `at` and `event`, in `ledger.jsonl` under the data directory: `RECAP_DIR` when set, else `~/.cache/recap`. A `fire` line's `outcome` says what the trigger did: `cleared`, `notify only`, `user returned` (a turn started or ended after the trigger was scheduled, or a later session holds the pane or thread record, so it stood down; `cancelled: true` when the next Stop hook killed it while it slept), `input box not empty`, `worker thread`, `no run count`, and others. A `load` line records `chars` (the recap's length), `full` (the length of the complete string had it been sent whole), `sent` (the length actually sent, all parts together), `parts` (how many hooks it took) and `split` (`true` when the recap was shortened; see Long recaps). A `part missing` line means a hook waited 8 seconds and hook 1 left it nothing. Ledgers written before v1 use two names for `user returned`: `superseded` and `turn in progress`. Count them together, for example:
 
 ```sh
 jq -r 'select(.event=="fire") | .outcome | if .=="superseded" or .=="turn in progress" then "user returned" else . end' \

@@ -28,7 +28,7 @@ Built by a script from the transcript:
 - `git status` and unpushed commits
 - background commands and subagents that never reported back
 - issues and pull requests the session opened
-- the last ten assistant messages, each clipped at 3,000 characters, 32,000 in total
+- the last ten assistant messages, without progress notes (one line of up to 200 characters that is not the turn's last message), each clipped at 3,000 characters, 32,000 in total
 - last, when the session started from a recap: that recap, under "Carried from earlier sessions" (see below)
 
 In a replay of 39 sessions cut at 200k tokens, a blind judge scored continuations that started from this note the same as continuations with the full context. A two-pass model summary scored no better and was the only form that introduced wrong facts.
@@ -60,11 +60,11 @@ Claude Code caps a hook's `additionalContext` at 10,000 characters. Over that, i
 
 1. the header: working directory, branch, transcript path and the first request;
 2. the state: `git status` and unpushed commits, the last test or build, work not reported finished, files edited, and issues and pull requests opened;
-3. the newest messages, user and assistant, working back in time and shown oldest first in one section. Whole messages are kept or left out; only a newest message that does not fit on its own is clipped;
+3. the messages, shown oldest first in one section ([#37](https://github.com/theaiteam-dev/recap/issues/37)). They are chosen in this order: the user's first request, the newest message and the newest reply, the user's newest message, the reply before the newest one, the user's other messages, the agent's other replies, the last two newest first. A message that does not fit is passed over and older ones are still tried. Only the newest message and the last two replies are ever clipped; the second of those gets the room the user's messages leave. A line such as `[2 messages left out here]` marks each place where messages are missing;
 4. the files read, if there is room;
 5. the blocks carried from earlier sessions, newest first, whole blocks only, while they fit, under the section's heading. An older block never goes in without the newer ones. The last line names each block left out by session and end time ("carried session <id> (ended 2026-12-16 10:05Z)"); the full recap always holds them.
 
-The last line names the full recap, `loaded/<new session>.md` under the data directory, and the time of the newest message left out: "Older detail is in `<path>`. Read it if you need anything from 2026-12-16 10:17Z or earlier." A recap that fits is sent whole, unchanged.
+The last line names the full recap, `loaded/<new session>.md` under the data directory, and the time of the newest message left out: "Older detail is in `<path>`. Read it if you need the messages left out here, the newest from 2026-12-16 10:17Z." A recap that fits is sent whole, unchanged.
 
 ## How it works
 

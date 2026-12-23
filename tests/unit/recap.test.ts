@@ -56,7 +56,8 @@ test("messages from other sessions are not the user's, but still ask for a reply
 
 test("T3 Code's own notices are not the user's, but still ask for a reply", () => {
   const last = user("Delegated task node:delegated-task:command%3Amcp%3Aabc (Fix it (#1, #2)) in child thread thread:delegated-task:command%3Amcp%3Aabc [completed]:\nI opened one PR.", { entrypoint: "t3-code", promptSource: "sdk" });
-  const typed = ["first request", "Update on pull request #7 when you can, please", "Delegated task node:x looks stuck, can you check it?"];
+  const typed = ["first request", "Update on pull request #7 when you can, please", "Delegated task node:x looks stuck, can you check it?",
+    "Update on pull request #7 (https://github.com/o/r/pull/7), which T3 Code is watching for you: please explain this wording"];
   const s = parseTranscript(transcript([
     ...typed.map((t) => user(t)),
     user("Update on pull request #7 (https://github.com/o/r/pull/7), which T3 Code is watching for you:\n- All 6 checks passed on fef1c79.\n\nLook into each item."),

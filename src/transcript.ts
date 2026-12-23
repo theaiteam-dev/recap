@@ -49,7 +49,7 @@ const OTHER_SESSION = /^(Another Claude session sent a message:\s*)?<(teammate|a
 // What T3 Code sends into a thread by itself, as a user turn: news of a pull request it watches,
 // and the result of a delegated task (#36, #37). The whole opening is matched, so a message the
 // user typed that only starts the same way is kept.
-const T3_NOTICE = /^(Update on pull request #\d+ \(https?:\/\/\S+\), which T3 Code is watching for you:|Delegated task node:\S+ \(.*\) in child thread thread:\S+ \[\w+\]:)/;
+const T3_NOTICE = /^(Update on pull request #\d+ \(https?:\/\/\S+\), which T3 Code is watching for you:(?=\s*(?:\n|$|- ))|Delegated task node:\S+ \(.*\) in child thread thread:\S+ \[\w+\]:(?=\s*(?:\n|$)))/;
 
 function textOf(content: unknown): string {
   if (typeof content === "string") return content;

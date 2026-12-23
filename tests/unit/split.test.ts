@@ -1,6 +1,6 @@
 import "../setup.ts"; // first: isolates the test from live data and real CLIs, from any directory
 import { describe, expect, test } from "bun:test";
-import { buildNote } from "../../src/note.ts";
+import { buildNote, isProgress } from "../../src/note.ts";
 import { BUDGET, fitRecap } from "../../src/split.ts";
 import type { Session } from "../../src/transcript.ts";
 
@@ -97,7 +97,7 @@ describe("fitRecap", () => {
 
     test("ends with the pointer line naming the full recap and the newest message left out", () => {
       const last = out.context.trimEnd().split("\n").at(-1)!;
-      expect(last).toStartWith(`Older detail is in \`${PATH}\`. Read it if you need anything from `);
+      expect(last).toStartWith(`Older detail is in \`${PATH}\`. Read it if you need the messages left out here, the newest from `);
       // The newest message left out is the oldest kept message's predecessor in time.
       const kept = [...out.context.matchAll(/reply (\d+): /g)].map((m) => Number(m[1]));
       const oldestKeptReply = Math.min(...kept);
@@ -132,5 +132,88 @@ describe("fitRecap", () => {
     expect(out.split).toBe(true);
     expect(out.context).toContain("You: reply 11: ## Plan\n\nstep one\n\n## Risks\n\nnone");
     expect(out.context).not.toContain("sections left out here: Plan");
+  });
+
+  // #37: what the next turn needs.
+  const build = (sess: Session) => buildNote({ session: sess, transcriptPath: "/t/old.jsonl", cwd: "/repo", repo: { branch: "", status: "", unpushed: "" }, now: ts(59) });
+  const count = (text: string, part: string) => text.split(part).length - 1;
+
+  test("a thread of ten messages or fewer keeps its first message, once", () => {
+    const out = fitRecap(PREAMBLE, note(6, 2500), PATH);
+    expect(out.split).toBe(true);
+    expect(count(out.context, "user message 0 about step 0")).toBe(1);
+    expect(count(fitRecap(PREAMBLE, note(12, 2500), PATH).context, "user message 0 about step 0")).toBe(1);
+  });
+
+  test("the first message is kept when the user's later messages would fill the budget", () => {
+    const sess = session(10, 2500);
+    sess.typed.forEach((t, i) => { t.text = `long ${i}: ${"u".repeat(1100)}`; });
+    const out = fitRecap(PREAMBLE, build(sess), PATH);
+    expect(out.context).toContain("User: long 0: ");
+    expect(out.context).toContain("User: long 9: ");
+    expect(out.context).toContain("You: reply 9: ");
+    expect(out.context.length).toBeLessThanOrEqual(BUDGET);
+  });
+
+  test("the user's messages go in before the agent's older replies", () => {
+    const out = fitRecap(PREAMBLE, note(10, 2500), PATH);
+    for (let i = 0; i < 10; i++) expect(out.context).toContain(`user message ${i} about`);
+    expect(out.context).not.toContain("reply 0: ");
+  });
+
+  test("the reply before the newest one goes in before the user's older messages", () => {
+    const sess = session(8, 2900);
+    sess.typed.forEach((t, i) => { t.text = `long ${i}: ${"u".repeat(900)}`; });
+    const out = fitRecap(PREAMBLE, build(sess), PATH);
+    for (const part of ["User: long 0: ", "User: long 7: ", "You: reply 7: ", "You: reply 6: "]) expect(out.context).toContain(part);
+    expect(out.context).not.toContain("User: long 1: ");
+  });
+
+  test("the start of the reply before the newest one goes in when the whole of it does not fit", () => {
+    const sess = session(4, 2950);
+    for (const i of [0, 3]) sess.typed[i]!.text = `long ${i}: ${"u".repeat(1180)}`;
+    sess.lastTest!.output = "t".repeat(700); // too little room left for the whole of reply 2
+    const out = fitRecap(PREAMBLE, build(sess), PATH);
+    for (const part of ["long 0: ", "user message 1 about", "user message 2 about", "long 3: "]) expect(out.context).toContain(`User: ${part}`);
+    expect(out.context).toMatch(/You: reply 2: x+ …\[clipped\]/);
+    expect(out.context.length).toBeLessThanOrEqual(BUDGET);
+  });
+
+  test("a message that does not fit is passed over, and the place is marked", () => {
+    const sess = session(6, 300);
+    sess.said[3]!.text = `big: ${"b".repeat(2900)}`;
+    for (const i of [4, 5]) sess.said[i]!.text = `reply ${i}: ${"x".repeat(2900)}`;
+    const out = fitRecap(PREAMBLE, build(sess), PATH);
+    expect(out.split).toBe(true);
+    expect(out.context).not.toContain("big: ");
+    for (const i of [0, 1, 2, 4, 5]) expect(out.context).toContain(`reply ${i}: `);
+    expect(out.context).toMatch(/user message 3 about step 3\n\n---\n\n\[1 message left out here\]\n\n---\n\n/);
+    expect(out.context.trimEnd()).toEndWith("Read it if you need the messages left out here, the newest from 2026-12-16 10:07Z.");
+  });
+
+  test("the newest reply goes in, clipped if need be, when the user wrote last", () => {
+    const sess = session(8, 2900);
+    sess.typed.forEach((t) => { t.text = "u".repeat(1100); });
+    sess.typed.push({ ts: ts(30), text: "and one more thing" });
+    const out = fitRecap(PREAMBLE, build(sess), PATH);
+    expect(out.context).toContain("User: and one more thing");
+    expect(out.context).toContain("You: reply 7: ");
+    expect(out.context.length).toBeLessThanOrEqual(BUDGET);
+  });
+
+  test("progress notes take no place among the last ten replies", () => {
+    const sess = session(12, 100);
+    sess.said = sess.said.flatMap((m) => [{ ts: m.ts, text: "Merged. Now I'll check the deploy.", midTurn: true as const }, m]);
+    const n = build(sess);
+    expect(n).not.toContain("Now I'll check the deploy");
+    expect(n).toContain("## Your last 10 messages");
+    expect(n).toContain("reply 2: ");
+  });
+
+  test("a short last answer, and a long or many-line message mid-turn, are not progress notes", () => {
+    expect(isProgress({ ts: "", text: "Merged." })).toBe(false);
+    expect(isProgress({ ts: "", text: "Merged.", midTurn: true })).toBe(true);
+    expect(isProgress({ ts: "", text: "Two problems:\n- a", midTurn: true })).toBe(false);
+    expect(isProgress({ ts: "", text: "x".repeat(201), midTurn: true })).toBe(false);
   });
 });

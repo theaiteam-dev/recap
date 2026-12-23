@@ -54,6 +54,31 @@ test("messages from other sessions are not the user's, but still ask for a reply
   expect(s.askedAt).toBe(last.timestamp);
 });
 
+test("T3 Code's own notices are not the user's, but still ask for a reply", () => {
+  const last = user("Delegated task node:delegated-task:command%3Amcp%3Aabc (Fix it (#1, #2)) in child thread thread:delegated-task:command%3Amcp%3Aabc [completed]:\nI opened one PR.", { entrypoint: "t3-code", promptSource: "sdk" });
+  const typed = ["first request", "Update on pull request #7 when you can, please", "Delegated task node:x looks stuck, can you check it?",
+    "Update on pull request #7 (https://github.com/o/r/pull/7), which T3 Code is watching for you: please explain this wording"];
+  const s = parseTranscript(transcript([
+    ...typed.map((t) => user(t)),
+    user("Update on pull request #7 (https://github.com/o/r/pull/7), which T3 Code is watching for you:\n- All 6 checks passed on fef1c79.\n\nLook into each item."),
+    last,
+  ]));
+  expect(s.typed.map((t) => t.text)).toEqual(typed);
+  expect(s.askedAt).toBe(last.timestamp);
+});
+
+test("only messages the agent followed with another in the same turn are mid-turn", () => {
+  const say = (text: string) => assistant([{ type: "text", text }]);
+  const s = parseTranscript(transcript([
+    user("go"), say("Looking."), assistant([use("t1", "Bash", { command: "ls" })]), result("t1", "a"), say("Done."),
+    user("<task-notification><task-id>abc</task-id></task-notification>"), say("The build passed."),
+    user("merge it"), say("Merging."), say("Merged."),
+  ]));
+  expect(s.said.map((m) => [m.text, Boolean(m.midTurn)])).toEqual([
+    ["Looking.", true], ["Done.", false], ["The build passed.", false], ["Merging.", true], ["Merged.", false],
+  ]);
+});
+
 test("context, call time and cache lifetime come from the last main-thread call", () => {
   const s = parseTranscript(transcript([
     user("go"),

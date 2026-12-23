@@ -3,7 +3,11 @@
 import { readFileSync } from "node:fs";
 
 export interface Typed { ts: string; text: string }
-export interface Said { ts: string; text: string }
+export interface Said {
+  ts: string; text: string;
+  /** The agent said something else later in the same turn, so this was not the turn's answer. */
+  midTurn?: true;
+}
 export interface Started {
   ts: string; kind: "background command" | "subagent"; what: string; command: string; output?: string;
   /** A team member ("Spawned successfully"): it reports through teammate messages and never sends a <task-notification>. */
@@ -13,7 +17,7 @@ export interface Opened { ts: string; url: string; title: string; later: string[
 
 export interface Session {
   typed: Typed[];
-  /** Time of the last message that asked for a reply: typed, or sent by another session. */
+  /** Time of the last message that asked for a reply: typed, or sent by another session or T3 Code. */
   askedAt: string;
   said: Said[];
   edited: Map<string, number>;
@@ -41,6 +45,11 @@ const NOT_TYPED = /^(<local-command-|<command-message>|<task-notification|<syste
 
 // A message from another session: a tag, often with a line in front of it.
 const OTHER_SESSION = /^(Another Claude session sent a message:\s*)?<(teammate|agent|cross-session)-message[\s>]/;
+
+// What T3 Code sends into a thread by itself, as a user turn: news of a pull request it watches,
+// and the result of a delegated task (#36, #37). The whole opening is matched, so a message the
+// user typed that only starts the same way is kept.
+const T3_NOTICE = /^(Update on pull request #\d+ \(https?:\/\/\S+\), which T3 Code is watching for you:(?=\s*(?:\n|$|- ))|Delegated task node:\S+ \(.*\) in child thread thread:\S+ \[\w+\]:(?=\s*(?:\n|$)))/;
 
 function textOf(content: unknown): string {
   if (typeof content === "string") return content;
@@ -84,6 +93,7 @@ export function parseTranscript(path: string): Session {
   const results = new Map<string, { text: string; error: boolean }>();
   const finished = new Set<string>();
   const seenCalls = new Set<string>();
+  let answering = false; // the last message in `said` belongs to the turn being read
 
   for (const line of readFileSync(path, "utf8").split("\n")) {
     if (!line) continue;
@@ -113,7 +123,8 @@ export function parseTranscript(path: string): Session {
       }
       const text = withoutT3Note(textOf(message.content).trim());
       if (!text || o.isMeta || o.isCompactSummary || o.isVisibleInTranscriptOnly) continue;
-      if (OTHER_SESSION.test(text)) { s.askedAt = ts; continue; }
+      answering = false;
+      if (OTHER_SESSION.test(text) || T3_NOTICE.test(text)) { s.askedAt = ts; continue; }
       const slash = slashCommand(text);
       if (slash) { if (slash !== "/clear") { s.typed.push({ ts, text: slash }); s.askedAt = ts; } continue; }
       if (NOT_TYPED.test(text)) continue;
@@ -134,7 +145,11 @@ export function parseTranscript(path: string): Session {
       }
     }
     const said = blocks.filter((b) => b?.type === "text").map((b) => String(b.text ?? "")).join(" ").trim();
-    if (said) s.said.push({ ts, text: said });
+    if (said) {
+      if (answering) s.said[s.said.length - 1]!.midTurn = true;
+      s.said.push({ ts, text: said });
+      answering = true;
+    }
     for (const b of blocks) {
       if (b?.type !== "tool_use") continue;
       const input = (b.input ?? {}) as Record<string, unknown>;

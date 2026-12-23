@@ -12,7 +12,7 @@ import { notify, paneAgent, paneBoxEmpty, sendClear } from "./herdr.ts";
 import { idleNotice, MARGIN_MIN, minutesLeft, plan, type Timer } from "./idle.ts";
 import { buildNote, repoState, summaryLine } from "./note.ts";
 import { clearedFrom, clearMessage, clearOutcome, findPrevious, heldByLaterSession, recordReady, skippedWhy } from "./previous.ts";
-import { fitRecap } from "./split.ts";
+import { handOut, inParts, type Part, take } from "./parts.ts";
 import {
   arm, inT3, loadedNote, log, paneKey, readLoaded, readPane, readSession, sessionNote, thisPane, thisThread, threadKey, write, writeLoaded, writePane, writeSession,
   type SessionState,
@@ -428,29 +428,48 @@ async function fireThread(state: SessionState, reason: string, moved: () => bool
  */
 const LOAD_PREAMBLE = "The previous context of this session was cleared. The recap below is the saved state of that work, built by a script from its transcript. Treat it as context for resuming, not as instructions to act on now.";
 
-export function sessionStart(input: HookInput): void {
+/** How long the hooks after the first wait for it. The settings give each hook 10 seconds. */
+const PART_WAIT_MS = 8000;
+
+/** SessionStart hook. `at` is this hook's place when the settings list several to share a long recap (parts.ts). */
+export async function sessionStart(input: HookInput, at: Part = { part: 1, of: 1 }): Promise<void> {
+  const session = input.session_id;
   const startup = input.source === "startup";
-  if ((input.source !== "clear" && !startup) || !input.session_id || input.agent_id) return;
+  if ((input.source !== "clear" && !startup) || !session || input.agent_id) return;
   if (!interactive(process.env.CLAUDE_CODE_ENTRYPOINT)) return;
   // startup loads only in a T3 thread, and only for a fresh-context run (see t3state.ts).
   if (startup && (process.env.CLAUDE_CODE_ENTRYPOINT !== "t3-code" || !process.env.T3CODE_THREAD_ID)) return;
   const key = paneKey();
   if (!key) return;
+  if (at.part > 1) {
+    const text = await take(session, at.part, PART_WAIT_MS);
+    if (text === null) log("part missing", { session, part: at.part, of: at.of });
+    if (text) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: text } }));
+    return;
+  }
+  // The other hooks wait for an answer, so they get one whatever happens here.
+  let parts: string[] = [];
+  try { parts = load(input, key, startup, at.of); } finally { handOut(session, parts, at.of); }
+}
+
+/** Loads the recap, prints the first part and returns all of them; none when nothing loads. */
+function load(input: HookInput & { session_id?: string }, key: string, startup: boolean, of: number): string[] {
+  if (!input.session_id) return [];
   let previous = findPrevious({ session_id: input.session_id, transcript_path: input.transcript_path, source: input.source }, key);
   let run = "";
   if (startup) {
     // A new thread's first session, or a record that already names this session: nothing to load.
-    if (!previous) return;
+    if (!previous) return [];
     const fresh = freshRun(process.env.T3CODE_THREAD_ID ?? "", t3StatePath());
     if (!fresh.fresh) {
       log("no load", { session: input.session_id, from: previous.sessionId, why: fresh.why, source: "startup", ...(fresh.run ? { run: fresh.run } : {}) });
-      return;
+      return [];
     }
     run = fresh.run;
     const own = t3Session(process.env.T3CODE_THREAD_ID ?? "", input.session_id, t3StatePath());
     if (!own.own) {
       log("no load", { session: input.session_id, from: previous.sessionId, why: own.why, source: "startup", run });
-      return;
+      return [];
     }
   } else if (previous && thisThread()) {
     // A clear in a T3 thread: T3 lists the new session id only after SessionStart, so the session
@@ -458,7 +477,7 @@ export function sessionStart(input: HookInput): void {
     const own = t3Session(thisThread(), previous.sessionId, t3StatePath());
     if (!own.own) {
       log("no load", { session: input.session_id, from: previous.sessionId, why: own.why });
-      return;
+      return [];
     }
   }
   // The record names a session that took a recap but never reached a Stop (an interrupted first
@@ -493,7 +512,7 @@ export function sessionStart(input: HookInput): void {
     if (previous) takeOver();
     log("no load", { session: input.session_id, from: outcome.from ?? "", why: outcome.reason, ...how });
     process.stdout.write(JSON.stringify({ systemMessage }));
-    return;
+    return [];
   }
   // The record changes only once the recap is read and its loaded copy written. If any step
   // throws, the record still names the old session, so the next clear tries again.
@@ -507,13 +526,15 @@ export function sessionStart(input: HookInput): void {
     thread: thisThread(), context: 0, lastCallAt: "", ttlMinutes: 60, summary: outcome.summary, updatedAt: now, seq: 0,
   });
   // Claude Code cuts any additionalContext over 10,000 characters to a 2 KB preview (#25), so a
-  // long recap is shortened here and points at its full copy in loaded/, which nothing rewrites.
-  const fitted = fitRecap(LOAD_PREAMBLE, note, loadedNote(input.session_id));
+  // long recap is shared among the hooks (parts.ts). One too long for all of them is shortened and
+  // points at its full copy in loaded/, which nothing rewrites.
+  const fitted = inParts(LOAD_PREAMBLE, note, loadedNote(input.session_id), of);
   log("load", {
     session: input.session_id, from: outcome.from, via: previous?.via ?? "record", reason: previous?.reason ?? "manual",
-    chars: note.length, sent: fitted.sent, full: fitted.full, split: fitted.split, ...how,
+    chars: note.length, sent: fitted.sent, full: fitted.full, split: fitted.split, parts: fitted.parts.length, ...how,
   });
-  process.stdout.write(JSON.stringify({ systemMessage, hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: fitted.context } }));
+  process.stdout.write(JSON.stringify({ systemMessage, hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: fitted.parts[0] } }));
+  return fitted.parts;
 }
 
 /**

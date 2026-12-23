@@ -2,7 +2,7 @@
 // needed-facts test scored (skim's private spec, docs/context-handoff.md): no model call, the last
 // ten typed user messages and the last ten assistant messages.
 import { spawnSync } from "node:child_process";
-import type { Session } from "./transcript.ts";
+import type { Said, Session } from "./transcript.ts";
 
 /**
  * Heading of the last section of a recap: the recap the session was loaded with, carried forward
@@ -14,12 +14,20 @@ export const USER_MESSAGES = 10;
 export const ASSISTANT_MESSAGES = 10;
 export const USER_CLIP = 1200;
 const ASSISTANT_CLIP = 3000;
+/** A mid-turn message this short, on one line, only says what the agent is doing ("Merged. Now I'll check the deploy."). */
+const PROGRESS_MAX = 200;
 /** Budget for the assistant section; older messages are dropped past it, never below five. */
 const ASSISTANT_BUDGET = 32_000;
 
 export function stamp(ts: string): string { return ts ? `[${ts.slice(0, 10)} ${ts.slice(11, 16)}Z]` : "[no time]"; }
 export function clip(text: string, n: number): string { const t = text.trim(); return t.length <= n ? t : `${t.slice(0, n)} …[clipped]`; }
 export function oneLine(text: string): string { return text.replace(/\s*\n\s*/g, " "); }
+
+/** A progress note, which takes no place among the last ten messages (#37). A turn's last message never is one. */
+export function isProgress(m: Said): boolean {
+  const t = m.text.trim();
+  return Boolean(m.midTurn) && t.length <= PROGRESS_MAX && !t.includes("\n");
+}
 
 export interface RepoState { branch: string; status: string; unpushed: string }
 
@@ -88,7 +96,7 @@ export function buildNote({ session: s, transcriptPath, cwd, repo, now, decision
     out.push("");
   }
 
-  let said = s.said.slice(-ASSISTANT_MESSAGES).map((m) => `${stamp(m.ts)} ${clip(m.text, ASSISTANT_CLIP)}`);
+  let said = s.said.filter((m) => !isProgress(m)).slice(-ASSISTANT_MESSAGES).map((m) => `${stamp(m.ts)} ${clip(m.text, ASSISTANT_CLIP)}`);
   while (said.length > 5 && said.reduce((n, m) => n + m.length, 0) > ASSISTANT_BUDGET) said = said.slice(1);
   if (said.length) {
     out.push(`## Your last ${said.length} messages to the user, oldest first`, "", said.join("\n\n---\n\n"), "");

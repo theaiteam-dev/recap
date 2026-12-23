@@ -4,9 +4,12 @@
 // recap whole when the complete string fits in BUDGET, and otherwise builds the inline part
 // itself, in this order: the header (working directory, branch, transcript, first request), the
 // session state (git, last test or build, files edited, work not reported finished, issues and
-// pull requests opened), then the newest messages, working back in time, then the files read, then
+// pull requests opened), then the messages (#37): the user's first request, the newest message and
+// the newest reply, the user's newest message, the reply before the newest, the user's other
+// messages, the agent's other replies. The last two go newest first. A message that does not fit is
+// passed over, and a line marks each place where messages were left out. Then the files read, then
 // the blocks carried from earlier sessions (#28), newest first, whole blocks only, while they fit.
-// A last line points at the full recap and says how far back the left-out messages start.
+// A last line points at the full recap and says when the newest left-out message was sent.
 
 import { CARRY_HEADING } from "./note.ts";
 
@@ -100,15 +103,24 @@ function messages(secs: Section[]): Message[] {
   return out.sort((a, b) => key(a).localeCompare(key(b)) || (a.who === b.who ? a.order - b.order : a.who === "User" ? -1 : 1));
 }
 
-function renderMessages(kept: Message[]): string {
+/** The kept messages in time order, with a line where messages between or before them were left out. */
+function renderMessages(kept: Message[], all: Message[]): string {
   if (!kept.length) return "";
-  const items = kept.map((m) => `[${m.ts}] ${m.who}: ${m.text}`);
+  const items: string[] = [];
+  let left = 0;
+  const gap = () => { if (left) items.push(`[${left} message${left === 1 ? "" : "s"} left out here]`); left = 0; };
+  for (const m of all) {
+    if (!kept.includes(m)) { left++; continue; }
+    gap();
+    items.push(`[${m.ts}] ${m.who}: ${m.text}`);
+  }
+  gap();
   return `## The most recent messages, oldest first\n\n${items.join("\n\n---\n\n")}\n`;
 }
 
 /** `leftOut`: names of the sections and carried blocks left out, as the pointer line gives them. */
 function pointer(path: string, leftOutFrom: string | undefined, leftOut: string[]): string {
-  const from = leftOutFrom ? ` Read it if you need anything from ${leftOutFrom} or earlier` : " Read it if you need more detail";
+  const from = leftOutFrom ? ` Read it if you need the messages left out here, the newest from ${leftOutFrom}` : " Read it if you need more detail";
   const secs = leftOut.length ? `, or the sections left out here: ${leftOut.join("; ")}` : "";
   return `Older detail is in \`${path}\`.${from}${secs}.`;
 }
@@ -139,19 +151,23 @@ export function fitRecap(preamble: string, note: string, path: string, budget = 
   const low = LOW_HEADINGS.flatMap((h) => secs.filter((s) => s.heading.startsWith(h)));
   const carried = secs.filter((s) => s.heading === CARRY_HEADING);
   const blocks = carried.flatMap((s) => carriedBlocks(s.body.slice(s.body.indexOf("\n") + 1)));
-  const all = messages(secs);
+  let all = messages(secs);
+  // The first request has its own section only when it is older than the last ten messages. In a
+  // shorter thread it is among them, and is kept there.
+  const firstTyped = first.length ? undefined : all.find((m) => m.who === "User" && !m.text.startsWith("/"));
+  const must = firstTyped ? [firstTyped] : [];
   const known = new Set([...first, ...state, ...low, ...carried]);
   const other = secs.filter((s) => !known.has(s) && !s.heading.startsWith(USER_HEADING) && !s.heading.startsWith(ASSISTANT_HEADING));
 
-  const build = (st: Section[], kept: Message[], lw: Section[], cb: string[] = []) => {
-    const dropped = all.filter((m) => !kept.includes(m));
+  const build = (st: Section[], kept: Message[], lw: Section[], cb: string[] = [], among = all) => {
+    const dropped = among.filter((m) => !kept.includes(m));
     const leftOutFrom = dropped.length ? dropped[dropped.length - 1]!.ts : undefined;
     const leftOut = [
       ...[...state, ...low, ...other].filter((s) => !st.includes(s) && !lw.includes(s)).map((s) => s.heading.replace(/^## /, "")),
       ...blocks.filter((b) => !cb.includes(b)).map(blockName),
     ];
     const carriedText = cb.length ? `${CARRY_HEADING}\n\n${cb.join("\n\n")}` : "";
-    const body = [head.trimEnd(), ...first.map((s) => s.body.trimEnd()), ...st.map((s) => s.body.trimEnd()), renderMessages(kept).trimEnd(), ...lw.map((s) => s.body.trimEnd()), carriedText]
+    const body = [head.trimEnd(), ...first.map((s) => s.body.trimEnd()), ...st.map((s) => s.body.trimEnd()), renderMessages(kept, among).trimEnd(), ...lw.map((s) => s.body.trimEnd()), carriedText]
       .filter(Boolean).join("\n\n");
     const context = `${preamble}\n\n${body}\n\n${pointer(path, leftOutFrom, leftOut)}\n`;
     return { context, leftOutFrom };
@@ -160,21 +176,37 @@ export function fitRecap(preamble: string, note: string, path: string, budget = 
 
   // The state, dropping sections from the least needed end until the header and state fit.
   let st = [...state];
-  while (st.length && !fits(build(st, [], []))) st = st.slice(0, -1);
+  while (st.length && !fits(build(st, must, []))) st = st.slice(0, -1);
 
-  // The newest messages, working back in time.
-  let kept: Message[] = [];
-  for (let i = all.length - 1; i >= 0; i--) {
-    const next = [all[i]!, ...kept];
-    if (!fits(build(st, next, []))) break;
-    kept = next;
-  }
-  // Not even the newest message fits whole: send as much of it as there is room for.
-  if (!kept.length && all.length) {
-    const newest = all[all.length - 1]!;
-    const room = budget - build(st, [{ ...newest, text: "" }], []).context.length;
-    if (room > 200) kept = [{ ...newest, text: clipTo(newest.text, room) }];
-  }
+  // The messages, by what the next turn is most likely to need (#37). One that does not fit is passed over.
+  let kept: Message[] = [...must];
+  const add = (m: Message | undefined) => {
+    if (!m || kept.includes(m)) return;
+    const next = all.filter((x) => x === m || kept.includes(x));
+    if (fits(build(st, next, []))) kept = next;
+  };
+  const newestFirst = [...all].reverse();
+  const [reply, replyBefore] = newestFirst.filter((m) => m.who === "You");
+  /** Adds the start of a message that does not fit whole, when there is room for more than `min` characters of it. */
+  const addStart = (m: Message | undefined, min: number) => {
+    if (!m || kept.includes(m)) return;
+    const at = all.indexOf(m);
+    const withText = (text: string) => { const c = [...all]; c[at] = { ...m, text }; return c; };
+    const empty = withText("");
+    const room = budget - build(st, empty.filter((x, i) => i === at || kept.includes(x)), [], [], empty).context.length;
+    if (room <= min) return;
+    all = withText(clipTo(m.text, room));
+    kept = all.filter((x, i) => i === at || kept.includes(x));
+  };
+  // The newest message and the newest reply, as much of them as there is room for.
+  for (const m of [newestFirst[0], reply]) { add(m); addStart(m, 200); }
+  // The user's newest message and the reply before the newest one, which often holds work still open.
+  add(newestFirst.find((m) => m.who === "User"));
+  add(replyBefore);
+  for (const m of newestFirst) if (m.who === "User") add(m);
+  // A reply opens with its result, so the start of a long one is worth more than an older one.
+  addStart(replyBefore, 500);
+  for (const m of newestFirst) if (m.who === "You") add(m);
 
   // Then the files read, if there is room.
   let lw: Section[] = [];

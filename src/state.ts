@@ -3,6 +3,7 @@
 //   sessions/<session>.decisions*  the user's earlier decisions in a long session, with RECAP_DECISIONS=1 (decide.ts)
 //   panes/<pane>.json             which session and note a herdr pane or T3 thread (t3--<thread>) holds, read when it is cleared
 //   loaded/<session>.md|.json     the note a cleared session started from, read by the recap-note mod
+//   parts/<session>.<n>           text for the nth SessionStart hook, deleted when it takes it (parts.ts)
 //   ledger.jsonl                  one line per decision
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";

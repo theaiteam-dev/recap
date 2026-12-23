@@ -58,7 +58,7 @@ On four long threads, three runs each, it kept 34 of 36 decisions that the last 
 
 Claude Code caps a hook's `additionalContext` at 10,000 characters. Over that, it saves the text to a file and gives the model only the path and a 2,000-character preview ([#25](https://github.com/theaiteam-dev/recap/issues/25)). The cap applies to each hook by itself, so the settings list several `SessionStart` hooks, `session-start 1/4` to `session-start 4/4`, and a recap over 9,500 characters goes out in as many parts as it needs, each at most 9,500 characters.
 
-- Claude Code runs the hooks at the same time. Hook 1 loads the recap, cuts it between messages, prints the first part and leaves the others in `parts/`. The other hooks wait for theirs, up to 8 seconds, and delete the file as they take it.
+- Claude Code runs the hooks at the same time. Hook 1 loads the recap, cuts it between messages (inside one only when the parts would not hold it otherwise), prints the first part and leaves the others in `parts/`. The other hooks wait for theirs, up to 8 seconds, and delete the file as they take it.
 - Each part says which it is, counting only the parts in use ("part 2 of 3"), since they can arrive in any order. Part 1 names the full recap in `loaded/`.
 - A hook with nothing to send prints nothing and exits normally. So a short recap comes from hook 1 alone, and nothing is added when no recap loads.
 

@@ -54,6 +54,16 @@ describe("inParts", () => {
     expect(r.parts[1]).toContain("part 2 of 2");
     for (let i = 0; i < 6; i++) expect(r.parts.join("")).toContain(`end${i}.`);
   });
+  test("cuts inside a message before leaving one out", () => {
+    const more = recap(10, 2900);
+    expect(cut(more).length).toBeGreaterThan(4); // cut between messages only, it needs a fifth part
+    const r = inParts("PRE", more, PATH, 4);
+    expect(r.split).toBe(false);
+    expect(r.parts).toHaveLength(4);
+    const words = (s: string) => s.replace(/\s|---/g, "");
+    expect(words(r.parts.map((p) => p.slice(p.indexOf("\n\n"))).join(""))).toBe(words(more));
+    for (const p of r.parts) expect(p.length).toBeLessThanOrEqual(9500);
+  });
   test("a recap too long for every hook is shortened, keeps the newest, and points at the full copy", () => {
     const r = inParts("PRE", recap(30), PATH, 4);
     expect(r.split).toBe(true);

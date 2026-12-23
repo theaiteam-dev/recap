@@ -31,17 +31,21 @@ const ROOM = BUDGET - LABEL_ROOM;
 // Where a recap may be cut: before a section, a carried session, or a message.
 const BETWEEN_MESSAGES = /\n\n(?=## |### Carried session |---\n\n\[|- \[)/g;
 
-/** Cuts text into pieces of at most `room` characters, between messages where it can. */
-export function cut(text: string, room = ROOM): string[] {
+/**
+ * Cuts text into pieces of at most `room` characters, between messages where it can. `tight` fills
+ * each piece instead, cutting at a line, a sentence or a word.
+ */
+export function cut(text: string, room = ROOM, tight = false): string[] {
   const out: string[] = [];
   let rest = text.trim();
   while (rest.length > room) {
     const window = rest.slice(0, room);
     // Messages are at most about 3,000 characters, so there is nearly always a place in the last 40%.
     const between = [...rest.slice(0, room + 20).matchAll(BETWEEN_MESSAGES)].map((m) => m.index).filter((i) => i <= room).at(-1) ?? 0;
-    const at = [between, window.lastIndexOf("\n\n"), window.lastIndexOf("\n")].find((i) => i > room * 0.6) ?? room;
+    const at = [between, window.lastIndexOf("\n\n"), window.lastIndexOf("\n"), window.lastIndexOf(". ") + 1, window.lastIndexOf(" ")]
+      .find((i) => i > room * (tight ? 0.95 : 0.6)) ?? room;
     out.push(rest.slice(0, at).trimEnd());
-    rest = rest.slice(at).replace(/^\n+/, "").replace(/^---\n\n/, "");
+    rest = rest.slice(at).replace(/^\s+/, "").replace(/^---\n\n/, "");
   }
   if (rest) out.push(rest);
   return out;
@@ -58,12 +62,16 @@ export interface Sent {
   full: number;
 }
 
-/** The recap as the text of up to `of` hooks: whole when it fits in them, otherwise shortened (fitRecap) until it does. */
+/**
+ * The recap as the text of up to `of` hooks. Cutting between messages leaves room unused, so a recap
+ * that needs too many parts that way is cut inside messages first, and only then shortened (fitRecap).
+ */
 export function inParts(preamble: string, note: string, path: string, of: number): Sent {
   const one = fitRecap(preamble, note, path);
   if (!one.split || of === 1) return { parts: [one.context], split: one.split, sent: one.sent, full: one.full };
 
   let pieces = cut(note);
+  if (pieces.length > of) pieces = cut(note, ROOM, true);
   const split = pieces.length > of;
   for (let budget = ROOM * of; pieces.length > of; budget -= 500) pieces = cut(fitRecap("", note, path, budget).context);
 

@@ -15,7 +15,8 @@ The rules below refuse every PR on size, on `allow_paths` and on `deny_paths`.
 
 Before this changes, the repository needs a CI workflow that runs the typecheck and the unit tests
 on every PR and concludes `success` when they pass. A maintainer can then add that check to
-`required_checks` and open a short list of paths, starting with documentation.
+`required_checks`, raise the two size limits, replace the `**` entry in `deny_paths` with the paths
+that stay closed, and open a short list in `allow_paths`, starting with documentation.
 
 ```yaml
 max_changed_lines: 0  # no change is small enough while no tests run on PRs
